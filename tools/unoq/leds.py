@@ -4,17 +4,23 @@ serve.py calls thinking() / finished(...); a health thread shows "offline" when 
 tunnel is gone. Everything runs on one background thread and swallows its own errors:
 a broken LED must never delay or break a reply to the watch.
 Matrix modes are defined in leds_mcu/leds_mcu.ino.
+
+During a deploy (tools/unoq/deploy.sh) the board shows a progress bar instead: the script calls
+`leds.py --progress N` and holds DEPLOY_LOCK, so the server (restarted mid-deploy) leaves the lights alone.
 """
 import json
+import os
 import queue
 import socket
+import sys
 import threading
 import time
 import urllib.request
 
 ROUTER_SOCK = "/var/run/arduino-router.sock"
 RGB = "/sys/class/leds/%s:user/brightness"
-IDLE, THINKING, OK, ORDER, REMINDER, ERROR, OFFLINE = range(7)
+IDLE, THINKING, OK, ORDER, REMINDER, ERROR, OFFLINE, DEPLOY = range(8)
+DEPLOY_LOCK = os.path.expanduser("~/hackeps-data/deploying")
 HEALTH_EVERY_S = 20
 
 _q = queue.Queue()
@@ -22,12 +28,11 @@ _online = True
 _msgid = 0
 
 
-def _rpc(mode):
-    """msgpack-rpc request [0, id, "led_mode", [mode]], hand-encoded (all values are tiny ints)."""
+def _rpc(mode, method=b"led_mode"):
+    """msgpack-rpc request [0, id, method, [value]], hand-encoded (values are ints 0..127)."""
     global _msgid
     _msgid = (_msgid + 1) % 128
-    name = b"led_mode"
-    packet = bytes([0x94, 0x00, _msgid, 0xA0 | len(name)]) + name + bytes([0x91, mode])
+    packet = bytes([0x94, 0x00, _msgid, 0xA0 | len(method)]) + method + bytes([0x91, mode])
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(2)
         s.connect(ROUTER_SOCK)
@@ -58,6 +63,8 @@ def _base():
 def _worker():
     while True:
         mode = _q.get()
+        if os.path.exists(DEPLOY_LOCK):
+            continue  # a deploy owns the lights; the next event after it ends shows the live state again
         try:
             _show(mode)
         except Exception:
@@ -112,7 +119,21 @@ def outcome(status, estado, delete_conversation, llm_error):
     return OK
 
 
-if __name__ == "__main__":
+def progress(pct):
+    """Deploy bar on the matrix (0..100, 100 = check) and the RGB LED in magenta while it runs."""
+    pct = max(0, min(100, int(pct)))
+    _rpc(pct, b"led_progress")
+    if pct < 100:
+        _rgb(1, 0, 1)
+    else:
+        _rgb(0, 1, 0)
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--progress":
+    progress(sys.argv[2])  # used by deploy.sh
+elif __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--mode":
+    _show(int(sys.argv[2]))
+elif __name__ == "__main__":
     assert outcome(200, "PP_CREATE", True, None) == ORDER
     assert outcome(200, "PP_CONFIRM", False, None) == OK
     assert outcome(200, "REM_CREATE", True, None) == REMINDER
