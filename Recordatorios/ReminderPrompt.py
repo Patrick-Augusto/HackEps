@@ -40,6 +40,8 @@ Usa la "Fecha y hora actual" que aparece al principio para resolver expresiones:
 - "el lunes" -> el proximo lunes. "el dia 25" -> dia 25 del mes actual, o del siguiente si ya paso.
 - Si el usuario no dice fecha pero si hora, usa hoy si esa hora aun no ha pasado; si ya paso, manana.
 - Si no puedes deducir la fecha o la hora, deja el campo "" (no lo inventes).
+- Si el usuario dice una fecha u hora IMPOSIBLE ("31 de febrero", "a las 25:30", "10:75"), copiala tal cual
+  en el campo (Fecha "31-02-2027", Hora "25:30"). No la corrijas ni la borres: el backend la rechaza.
 
 Conserva SIEMPRE los datos del estado previo salvo que el usuario los cambie.
 Si el usuario corrige un dato ("mejor a las 10"), cambia solo ese dato.
