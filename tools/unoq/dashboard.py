@@ -1,0 +1,275 @@
+"""Read-only monitoring page for the UNO Q server: activity, conversations, orders, Brain data, logs.
+
+Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
+Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import time
+from datetime import datetime
+
+from flask import Flask, render_template_string, request
+
+DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
+PORT = int(os.environ.get("DASH_PORT", "8080"))
+UNITS = ("hackeps-app", "hackeps-ngrok", "hackeps-collector", "hackeps-dash")
+AGENT_COLOR = {"PedidoPienso": "#3987e5", "Recordatorios": "#d95926"}  # validated on the dark surface
+CONVERSATION_GAP_S = 600
+
+dash = Flask(__name__)
+
+
+def rows(sql, args=()):
+    if not os.path.exists(DB):
+        return []
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in con.execute(sql, args)]
+    except sqlite3.OperationalError:  # table not created yet
+        return []
+    finally:
+        con.close()
+
+
+def hhmm(ts):
+    return datetime.fromtimestamp(ts).strftime("%d/%m %H:%M:%S")
+
+
+def conversations(limit=40):
+    """Groups turns: a new conversation starts after delete_conversation, a long gap, or an agent switch."""
+    turns = rows("SELECT * FROM turns ORDER BY ts DESC LIMIT 600")[::-1]
+    convs, cur = [], None
+    for t in turns:
+        if cur is None or cur["closed"] or t["agent"] != cur["agent"] or t["ts"] - cur["turns"][-1]["ts"] > CONVERSATION_GAP_S:
+            cur = {"agent": t["agent"], "turns": [], "closed": False}
+            convs.append(cur)
+        cur["turns"].append(t)
+        cur["closed"] = bool(t["delete_conversation"])
+    for c in convs:
+        c["start"], c["end"] = c["turns"][0]["ts"], c["turns"][-1]["ts"]
+        c["outcome"] = c["turns"][-1]["estado"] or "-"
+    return convs[::-1][:limit]
+
+
+def orders():
+    out = []
+    for t in rows("SELECT ts, user_text, reply, state_json FROM turns WHERE state_json LIKE '%\"Creados\"%' ORDER BY ts DESC"):
+        parms = (json.loads(t["state_json"] or "{}") or {}).get("ModelParms") or {}
+        creados = parms.get("Creados") or []
+        if not creados or not t["reply"] or "cread" not in t["reply"].lower():
+            continue
+        pedido = (parms.get("Pedido") or [{}])
+        out.append({"ts": t["ts"], "ids": ", ".join(str(c.get("pedido_id")) for c in creados),
+                    "kilos": sum(float(c.get("kilos_totales") or 0) for c in creados),
+                    "granja": (pedido[0] or {}).get("Granja", "-") if pedido else "-", "reply": t["reply"]})
+    return out
+
+
+def activity(hours=24):
+    """Turns per hour per agent, last `hours`, as SVG-ready bars."""
+    now = time.time()
+    start = now - now % 3600 - (hours - 1) * 3600
+    counts = {}
+    for r in rows("SELECT CAST((ts - ?) / 3600 AS INT) AS h, agent, COUNT(*) AS n FROM turns WHERE ts >= ? GROUP BY h, agent",
+                  (start, start)):
+        counts.setdefault(r["h"], {})[r["agent"]] = r["n"]
+    peak = max([sum(v.values()) for v in counts.values()] or [1])
+    bars = []
+    for h in range(hours):
+        y = 0
+        segs = []
+        for agent in AGENT_COLOR:
+            n = counts.get(h, {}).get(agent, 0)
+            if n:
+                segs.append({"agent": agent, "n": n, "y": y, "h": n / peak})
+                y += n / peak
+        label = datetime.fromtimestamp(start + h * 3600).strftime("%H:00")
+        bars.append({"label": label, "segs": segs, "total": sum(s["n"] for s in segs)})
+    return bars, peak
+
+
+def journal(lines, query):
+    cmd = ["journalctl", "--user", "--no-pager", "-o", "short-iso", "-n", str(lines)]
+    for u in UNITS:
+        cmd += ["-u", u]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.splitlines()
+    except Exception as error:
+        out = ["journalctl failed: %r" % error]
+    if query:
+        out = [l for l in out if query.lower() in l.lower()]
+    return out[::-1]
+
+
+@dash.route("/")
+def index():
+    tab = request.args.get("tab", "resumen")
+    ctx = {"tab": tab, "hhmm": hhmm, "colors": AGENT_COLOR, "db": DB}
+    day = time.time() - 86400
+    kpi = (rows("""SELECT COUNT(*) AS turns, SUM(status >= 500 OR llm_error IS NOT NULL) AS errors,
+                   CAST(AVG(latency_ms) AS INT) AS lat, CAST(AVG(llm_ms) AS INT) AS llm,
+                   SUM(llm_estado IS NOT NULL AND llm_estado != estado) AS overridden
+                   FROM turns WHERE ts >= ?""", (day,)) or [{}])[0]
+    last_run = (rows("SELECT * FROM collector_runs ORDER BY ts DESC LIMIT 1") or [None])[0]
+    ctx.update(kpi=kpi, last_run=last_run, orders=orders())
+    if tab == "resumen":
+        ctx["bars"], ctx["peak"] = activity()
+        ctx["recent"] = rows("SELECT * FROM turns ORDER BY ts DESC LIMIT 12")
+        ctx["slow"] = rows("SELECT * FROM turns WHERE ts >= ? ORDER BY latency_ms DESC LIMIT 5", (day,))
+    elif tab == "conversaciones":
+        ctx["convs"] = conversations()
+    elif tab == "brain":
+        ctx["program"] = rows("""SELECT p.*, f.nombre, f.tipo, f.vigente FROM program p LEFT JOIN farms f USING (granja)
+                                 ORDER BY p.granja, CAST(COALESCE(p.etapa, p.silo) AS INT)""")
+        ctx["reminders"] = rows("SELECT * FROM reminders ORDER BY scheduled_at DESC LIMIT 60")
+    elif tab == "logs":
+        ctx["q"] = request.args.get("q", "")
+        ctx["logs"] = journal(int(request.args.get("n", "300")), ctx["q"])
+    return render_template_string(PAGE, **ctx)
+
+
+PAGE = """<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raton4 monitor</title>
+{% if tab in ('resumen', 'logs') %}<meta http-equiv="refresh" content="15">{% endif %}
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root { color-scheme: dark;
+  --ink:#14120f; --soil:#2a2620; --line:#3a352d; --dust:#9c9483; --chalk:#ededE6;
+  --field:#8cc63f; --straw:#f2b544; --oxide:#e2553b; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--ink); color:var(--chalk); font:16px/1.45 "Barlow Semi Condensed", sans-serif; }
+header { display:flex; align-items:baseline; gap:24px; flex-wrap:wrap; padding:20px 24px 0; }
+h1 { font-size:26px; font-weight:700; margin:0; letter-spacing:.01em; }
+nav a { color:var(--dust); text-decoration:none; margin-right:18px; font-weight:600; padding-bottom:6px; }
+nav a[aria-current] { color:var(--chalk); border-bottom:2px solid var(--field); }
+nav a:focus-visible, button:focus-visible, input:focus-visible { outline:2px solid var(--straw); outline-offset:2px; }
+main { padding:16px 24px 48px; max-width:1280px; }
+.health { color:var(--dust); font-size:14px; margin-left:auto; }
+.ok { color:var(--field); } .bad { color:var(--oxide); }
+.tiles { display:flex; flex-wrap:wrap; gap:0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); margin:8px 0 28px; }
+.tile { padding:14px 28px 14px 0; margin-right:28px; border-right:1px solid var(--line); }
+.tile:last-child { border-right:0; }
+.tile b { display:block; font-size:34px; font-weight:700; line-height:1.1; font-variant-numeric:tabular-nums; }
+.tile span { color:var(--dust); font-size:14px; }
+h2 { font-size:19px; font-weight:600; margin:28px 0 10px; }
+table { border-collapse:collapse; width:100%; font-size:15px; }
+th { text-align:left; color:var(--dust); font-weight:500; border-bottom:1px solid var(--line); padding:6px 10px 6px 0; }
+td { border-bottom:1px solid var(--soil); padding:7px 10px 7px 0; vertical-align:top; }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+.muted { color:var(--dust); }
+.tag { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:baseline; }
+.legend { color:var(--dust); font-size:14px; margin:0 0 8px; } .legend span { margin-right:16px; }
+svg text { fill:var(--dust); font:12px "Barlow Semi Condensed", sans-serif; }
+.conv { border-left:2px solid var(--line); padding:4px 0 4px 16px; margin:0 0 22px; }
+.conv h3 { margin:0 0 6px; font-size:16px; font-weight:600; }
+.msg { margin:4px 0; max-width:820px; white-space:pre-line; }
+.msg .who { color:var(--dust); font-size:13px; display:block; }
+.user { color:var(--chalk); } .bot { color:#cfcbbf; }
+pre { font:13px/1.5 ui-monospace, Menlo, monospace; white-space:pre-wrap; word-break:break-word; margin:0; }
+form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); border:1px solid var(--line); padding:6px 10px; font:inherit; }
+.scroll { overflow-x:auto; }
+@media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } .tile { padding-right:16px; margin-right:16px; } }
+</style></head><body>
+<header>
+  <h1>raton4</h1>
+  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('brain','Datos Brain'),('logs','Logs')] %}
+    <a href="?tab={{t}}" {% if tab == t %}aria-current="page"{% endif %}>{{label}}</a>{% endfor %}</nav>
+  <div class="health">Brain snapshot:
+    {% if last_run %}<span class="{{ 'ok' if last_run.ok else 'bad' }}">{{ 'ok' if last_run.ok else 'falló' }}</span> {{ hhmm(last_run.ts) }}
+    {% else %}<span class="muted">todavía no</span>{% endif %}</div>
+</header>
+<main>
+<div class="tiles" aria-label="Últimas 24 horas">
+  <div class="tile"><b>{{ kpi.turns or 0 }}</b><span>turnos en 24 h</span></div>
+  <div class="tile"><b class="{{ 'bad' if kpi.errors else '' }}">{{ kpi.errors or 0 }}</b><span>errores</span></div>
+  <div class="tile"><b>{{ '%.1f'|format((kpi.lat or 0) / 1000) }} s</b><span>respuesta media</span></div>
+  <div class="tile"><b>{{ '%.1f'|format((kpi.llm or 0) / 1000) }} s</b><span>de eso, LLM</span></div>
+  <div class="tile"><b>{{ kpi.overridden or 0 }}</b><span>estados corregidos por Python</span></div>
+  <div class="tile"><b>{{ orders|length }}</b><span>pedidos creados</span></div>
+</div>
+
+{% if tab == 'resumen' %}
+  <h2>Turnos por hora</h2>
+  <p class="legend">{% for a, c in colors.items() %}<span><i class="tag" style="background:{{c}}"></i>{{a}}</span>{% endfor %}</p>
+  <div class="scroll"><svg viewBox="0 0 960 180" width="100%" role="img" aria-label="Turnos por hora, últimas 24 horas">
+    <line x1="0" y1="150" x2="960" y2="150" stroke="#3a352d"/>
+    {% for b in bars %}{% set x = loop.index0 * 40 + 6 %}
+      {% for s in b.segs %}
+        <rect x="{{x}}" y="{{ 150 - (s.y + s.h) * 130 + 1 }}" width="28" height="{{ [s.h * 130 - 2, 2]|max }}" rx="3" fill="{{ colors[s.agent] }}">
+          <title>{{ b.label }} · {{ s.agent }}: {{ s.n }} turnos</title></rect>
+      {% endfor %}
+      {% if b.total %}<text x="{{ x + 14 }}" y="{{ 150 - (b.segs|sum(attribute='h')) * 130 - 6 }}" text-anchor="middle">{{ b.total }}</text>{% endif %}
+      {% if loop.index0 % 3 == 0 %}<text x="{{ x + 14 }}" y="170" text-anchor="middle">{{ b.label }}</text>{% endif %}
+    {% endfor %}
+  </svg></div>
+
+  <h2>Últimos turnos</h2>
+  <div class="scroll"><table>
+    <tr><th>Hora</th><th>Agente</th><th>Usuario</th><th>Estado</th><th class="num">Total</th><th class="num">LLM</th><th>HTTP</th></tr>
+    {% for t in recent %}<tr>
+      <td class="muted">{{ hhmm(t.ts) }}</td>
+      <td><i class="tag" style="background:{{ colors.get(t.agent, '#9c9483') }}"></i>{{ t.agent }}</td>
+      <td>{{ t.user_text }}</td>
+      <td>{{ t.estado }}{% if t.llm_estado and t.llm_estado != t.estado %} <span class="muted">(LLM: {{ t.llm_estado }})</span>{% endif %}</td>
+      <td class="num">{{ '%.1f'|format(t.latency_ms / 1000) }} s</td>
+      <td class="num">{{ '%.1f'|format((t.llm_ms or 0) / 1000) }} s</td>
+      <td class="{{ 'bad' if t.status >= 500 else 'muted' }}">{{ t.status }}</td></tr>
+    {% else %}<tr><td colspan="7" class="muted">Sin turnos todavía. Habla con el reloj y aparecerán aquí.</td></tr>{% endfor %}
+  </table></div>
+
+  {% if slow %}<h2>Más lentos (24 h)</h2>
+  <table><tr><th>Hora</th><th>Usuario</th><th class="num">Total</th><th class="num">LLM</th><th>Error</th></tr>
+    {% for t in slow %}<tr><td class="muted">{{ hhmm(t.ts) }}</td><td>{{ t.user_text }}</td>
+      <td class="num">{{ '%.1f'|format(t.latency_ms / 1000) }} s</td><td class="num">{{ '%.1f'|format((t.llm_ms or 0) / 1000) }} s</td>
+      <td class="bad">{{ t.llm_error or '' }}</td></tr>{% endfor %}</table>{% endif %}
+
+{% elif tab == 'conversaciones' %}
+  {% for c in convs %}<section class="conv" style="border-color:{{ colors.get(c.agent, '#3a352d') }}">
+    <h3>{{ c.agent }} <span class="muted">· {{ hhmm(c.start) }} – {{ hhmm(c.end)[6:] }} · {{ c.turns|length }} turnos · {{ c.outcome }}</span></h3>
+    {% for t in c.turns %}
+      <p class="msg user"><span class="who">Tú</span>{{ t.user_text }}</p>
+      <p class="msg bot"><span class="who">Asistente · {{ t.estado }}</span>{{ t.reply }}</p>
+    {% endfor %}</section>
+  {% else %}<p class="muted">Sin conversaciones todavía.</p>{% endfor %}
+
+{% elif tab == 'pedidos' %}
+  <table><tr><th>Hora</th><th>Pedido</th><th>Granja</th><th class="num">Kilos</th><th>Respuesta</th></tr>
+    {% for o in orders %}<tr><td class="muted">{{ hhmm(o.ts) }}</td><td>{{ o.ids }}</td><td>{{ o.granja }}</td>
+      <td class="num">{{ '{:,.0f}'.format(o.kilos).replace(',', '.') }}</td><td>{{ o.reply }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">Ningún pedido creado desde que el registro está activo.</td></tr>{% endfor %}</table>
+
+{% elif tab == 'brain' %}
+  <h2>Programa de pienso: prevista frente a real</h2>
+  <div class="scroll"><table>
+    <tr><th>Granja</th><th>Etapa / silo</th><th>Pienso</th><th class="num">Prevista</th><th class="num">Real</th><th class="num">Restante máx.</th><th>Avance</th></tr>
+    {% for p in program %}{% set maxk = (p.prevista or 0) * (1 + (p.desvio or 0) / 100) %}<tr>
+      <td>{{ p.granja }} {{ p.nombre }}{% if not p.vigente %} <span class="muted">(no vigente)</span>{% endif %}</td>
+      <td>{{ p.etapa or ('silo ' ~ p.silo) }}</td><td>{{ p.pienso }}</td>
+      <td class="num">{{ '%.0f'|format(p.prevista or 0) }}</td><td class="num">{{ '%.0f'|format(p.real or 0) }}</td>
+      <td class="num">{{ '%.0f'|format([maxk - (p.real or 0), 0]|max) }}</td>
+      <td><svg width="120" height="10" role="img" aria-label="{{ '%.0f'|format(100 * (p.real or 0) / (p.prevista or 1)) }}% de lo previsto">
+        <rect width="120" height="10" rx="3" fill="#2a2620"/>
+        <rect width="{{ [120 * (p.real or 0) / (p.prevista or 1), 120]|min }}" height="10" rx="3" fill="#3987e5"/></svg></td></tr>
+    {% else %}<tr><td colspan="7" class="muted">Sin snapshot de Brain todavía.</td></tr>{% endfor %}
+  </table></div>
+  <h2>Recordatorios</h2>
+  <table><tr><th>Id</th><th>Programado</th><th>Texto</th><th>Tono</th><th>Estado</th></tr>
+    {% for r in reminders %}<tr><td class="muted">{{ r.reminder_id }}</td><td>{{ (r.scheduled_at or '').replace('T', ' ')[:16] }}</td>
+      <td>{{ r.text or 'Alarma sin texto' }}</td><td>{{ r.tone }}</td><td>{{ r.status }}</td></tr>{% endfor %}</table>
+
+{% elif tab == 'logs' %}
+  <form><input type="hidden" name="tab" value="logs"><input name="q" value="{{ q }}" placeholder="Filtrar (ej. ERROR, Peticion)" aria-label="Filtrar logs">
+    <span class="muted">Más recientes primero · se actualiza cada 15 s</span></form>
+  <pre>{% for l in logs %}<span class="{{ 'bad' if 'ERROR' in l or 'Traceback' in l else '' }}">{{ l }}</span>
+{% endfor %}</pre>
+{% endif %}
+</main></body></html>"""
+
+
+if __name__ == "__main__":
+    dash.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
