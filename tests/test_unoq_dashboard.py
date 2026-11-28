@@ -39,5 +39,30 @@ class DashboardHistoryTest(unittest.TestCase):
             self.assertEqual(client.get("/?tab=" + tab).status_code, 200, tab)
 
 
+class GranjeroPageTest(unittest.TestCase):
+    """Farmer page on the public URL: renders from the collector's tables, never exposes turns or logs."""
+
+    def test_pages_render_from_snapshot(self):
+        with sqlite3.connect(serve.DB) as con:
+            from tools.unoq import collector
+            con.executescript(collector.SCHEMA)
+            con.execute("INSERT INTO farms VALUES ('0001','Los Almendros','LLEIDA','ENGORDE',1)")
+            con.execute("INSERT INTO lots VALUES ('0001','03',1420,1,'2026-07-20T00:00:00')")
+            con.execute("INSERT INTO silos VALUES ('0001','1',10000)")
+            con.executemany("INSERT INTO program VALUES (?,?,?,?,?,?,?,?,?)", [
+                ("0001", "1", None, "CL-02", "Starter", 5000, 5250, 10, 10),
+                ("0001", "2", None, "CC-21", "Prestarter", 12000, 9100, 10, 10)])
+        client = serve.app.app.test_client()
+        self.assertEqual(client.get("/").status_code, 302)
+        lista = client.get("/granja").get_data(as_text=True)
+        self.assertIn("Los Almendros", lista)
+        self.assertIn("Etapa 2: Faltan 2.900 kg de CC-21", lista)
+        page = client.get("/granja/0001").get_data(as_text=True)
+        self.assertIn("Esta etapa ya no admite un pedido de 5.000 kg", page)  # máx 13200 - real 9100 = 4100 < 5000
+        self.assertIn("Etapa 1 · CL-02", page)
+        self.assertNotIn("user_text", page)
+        self.assertEqual(client.get("/granja/9999").status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()

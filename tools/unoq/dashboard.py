@@ -62,23 +62,7 @@ def orders():
 
 
 def farms_view():
-    """One row per farm: Brain snapshot (lots, program) crossed with weather and watch orders. Same math as the agent."""
-    lots, prog = rows("SELECT * FROM lots"), rows("SELECT * FROM program")
-    out = []
-    for f in rows("SELECT * FROM farms ORDER BY granja"):
-        g = f["granja"]
-        p_rows = [{"Etapa": p["etapa"], "Pienso": p["pienso"], "Prevista": p["prevista"], "Real": p["real"]}
-                  for p in prog if p["granja"] == g]
-        info = insights.lote([{"Lote": l["lote"], "Cantidad": l["cantidad"], "Estado": bool(l["activo"]),
-                               "FechaEntrada": l["fecha_entrada"]} for l in lots if l["granja"] == g], p_rows)
-        real = sum(p["Real"] or 0 for p in p_rows)
-        clima = insights.clima(f["localidad"], DB)
-        caliente = insights.calor(clima)
-        avisos = (["No vigente con consumo"] if not f["vigente"] and real else []) + \
-                 (["Consumo sin lote activo"] if real and not info else []) + \
-                 (["Calor {:.0f} °C el {}".format(caliente["tmax"], caliente["fecha"][8:] + "/" + caliente["fecha"][5:7])] if caliente else [])
-        pedidos = insights.pedidos_reloj(g, DB)
-        out.append(dict(f, info=info, clima=clima, pedido=pedidos[0] if pedidos else None, avisos=avisos))
+    out = insights.granjas(DB)
     peak = max([r["info"]["kg_animal"] for r in out if r["info"] and "kg_animal" in r["info"]] or [1])
     return out, peak
 

@@ -94,3 +94,37 @@ def pedidos_reloj(granja=None, db=None):
 
 def fecha_corta(ts):
     return datetime.fromtimestamp(ts).strftime("%d/%m %H:%M")
+
+
+def granjas(db=None, granja=None):
+    """Snapshot de Brain en SQLite (colector) cruzado con clima y pedidos del reloj: un dict por granja.
+
+    Lo usan el panel interno y el del granjero; la pagina no llama a Brain en cada visita."""
+    db = db or DB
+    where, args = (" WHERE granja = ?", (granja,)) if granja else ("", ())
+    lots, prog = _rows("SELECT * FROM lots" + where, args, db), _rows("SELECT * FROM program" + where, args, db)
+    silos = _rows("SELECT * FROM silos" + where, args, db)
+    out = []
+    for f in _rows("SELECT * FROM farms" + where + " ORDER BY granja", args, db):
+        g = f["granja"]
+        p_rows = [p for p in prog if p["granja"] == g]
+        info = lote([{"Lote": l["lote"], "Cantidad": l["cantidad"], "Estado": bool(l["activo"]),
+                      "FechaEntrada": l["fecha_entrada"]} for l in lots if l["granja"] == g],
+                    [{"Etapa": p["etapa"], "Pienso": p["pienso"], "Prevista": p["prevista"], "Real": p["real"]}
+                     for p in p_rows])
+        real = sum(p["real"] or 0 for p in p_rows)
+        dias = clima(f["localidad"], db)
+        caliente = calor(dias)
+        avisos = (["No vigente con consumo"] if not f["vigente"] and real else []) + \
+                 (["Consumo sin lote activo"] if real and not info else []) + \
+                 (["Calor {:.0f} °C el {}".format(caliente["tmax"], caliente["fecha"][8:] + "/" + caliente["fecha"][5:7])]
+                  if caliente else [])
+        pedidos = pedidos_reloj(g, db)
+        out.append(dict(f, info=info, clima=dias, pedidos=pedidos, pedido=pedidos[0] if pedidos else None, avisos=avisos,
+                        programa=p_rows, silos=[s for s in silos if s["granja"] == g]))
+    return out
+
+
+def snapshot_ts(db=None):
+    r = _rows("SELECT MAX(ts) AS ts FROM collector_runs WHERE ok = 1", db=db)
+    return r[0]["ts"] if r else None
