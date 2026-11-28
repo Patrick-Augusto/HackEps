@@ -151,6 +151,30 @@ class ReminderExitListCancelTest(unittest.TestCase):
         self.assertIn("Cancelado", r["reply"])
         self.assertEqual(self.brain.created, [])
 
+    def test_cancel_with_zero_one_or_two_matches(self):
+        # 2 matches: the LLM cannot pick one, sends no id -> ask which, cancel nothing.
+        r = turn(self.brain, None, "cancela el recordatorio", "REM_CANCEL")
+        self.assertEqual(self.brain.cancelled, [])
+        self.assertIn("¿Cuál cancelo?", r["reply"])
+        # 1 match: cancel exactly that one.
+        r = turn(self.brain, r["agent_state"], "el de las 9", "REM_CANCEL", reminder_id="r1")
+        self.assertEqual(self.brain.cancelled, ["r1"])
+        self.assertIn("Cancelado", r["reply"])
+        # 0 matches: nothing active -> say so, cancel nothing.
+        self.brain.active = []
+        r = turn(self.brain, r["agent_state"], "cancela el de las 9", "REM_CANCEL", reminder_id="r1")
+        self.assertEqual(self.brain.cancelled, ["r1"])
+        self.assertIn("No tienes recordatorios activos", r["reply"])
+
+    def test_listing_does_not_change_reminder_in_capture(self):
+        day = (now_spain() + timedelta(days=1)).strftime("%d-%m-%Y")
+        cap = turn(self.brain, None, "recuerdame pienso manana", "REM_CAPTURE", fecha=day, texto="Pienso")
+        captured = cap["agent_state"]["ModelParms"]["Reminder"]
+        for st in ("REM_INFO_LIST", "REM_CANCEL"):
+            r = turn(self.brain, cap["agent_state"], "que recordatorios tengo", st)  # LLM drops the Reminder
+            self.assertEqual(r["agent_state"]["ModelParms"]["Reminder"], captured, st)
+        self.assertEqual(self.brain.created, [])
+
 
 if __name__ == "__main__":
     unittest.main()
