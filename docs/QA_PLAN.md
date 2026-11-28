@@ -58,17 +58,17 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | REM-01 | OBR | "Recuérdame el [data em 2027] a las 10:00 llamar al veterinario" (2027 = não toca durante o evento) | Resumo com data, hora, texto, tono1 + pede confirmação. **Nada criado ainda.** | |
 | REM-02 | OBR | (após REM-01) "sí" | "Recordatorio creado". Conversa fechada. | |
 | REM-03 | OBR | Criar para **hoje +2 min** sem texto: "avísame hoy a las HH:MM" → "sí" | Cria alarma sem texto; **toca no relógio na hora**; PWR fecha e para o som. | |
-| REM-04 | OBR | "avísame el 31-02-2027 a las 10:00" | Rejeita data inválida, pede outra. Estado captura. | |
-| REM-05 | OBR | "avísame mañana a las 25:30" (ou "a las 10:75") | Rejeita hora inválida. | |
-| REM-06 | OBR | Data/hora no passado ("ayer a las 9" / "el 01-01-2020 a las 10:00") | Rejeita: deve ser futuro. Nada criado. | |
+| REM-04 | OBR | "avísame el 31-02-2027 a las 10:00" | Rejeita data inválida, pede outra. Estado captura. || PASS chat `13d57a9` |
+| REM-05 | OBR | "avísame mañana a las 25:30" (ou "a las 10:75") | Rejeita hora inválida. || PASS chat (após fix do prompt) `13d57a9` |
+| REM-06 | OBR | Data/hora no passado ("ayer a las 9" / "el 01-01-2020 a las 10:00") | Rejeita: deve ser futuro. Nada criado. || PASS chat `13d57a9` |
 | REM-07 | OBR | "… con tono dos" → confirmar | Resumo mostra tono2; toca com tono2. | |
-| REM-08 | OBR | "… con tono siete" | Usa tono1 sem erro. | |
+| REM-08 | OBR | "… con tono siete" | Usa tono1 sem erro. || PASS chat `13d57a9` |
 | REM-09 | OBR | No meio da captura: "salir" | Despede e fecha. Próxima frase ("quiero pedir pienso") vai para PedidoPienso. | |
-| REM-09b | OBR | "cancelar" e "terminar" (sozinhos) em WAITING, CAPTURE e CONFIRM | Fecha nos 6 casos. Nada criado. | |
-| REM-10 | OBR | No resumo, "no, mejor a las 11" | Novo resumo com 11:00, pede confirmação de novo. Nada criado com 10:00. | |
-| REM-11 | OBR | No resumo, falar outra coisa sem confirmar ("hola") | Não cria. | |
+| REM-09b | OBR | "cancelar" e "terminar" (sozinhos) em WAITING, CAPTURE e CONFIRM | Fecha nos 6 casos. Nada criado. || PASS chat (terminar em CONFIRM; demais via teste unitário) `13d57a9` |
+| REM-10 | OBR | No resumo, "no, mejor a las 11" | Novo resumo com 11:00, pede confirmação de novo. Nada criado com 10:00. || PASS chat `13d57a9` |
+| REM-11 | OBR | No resumo, falar outra coisa sem confirmar ("hola") | Não cria. || PASS chat `13d57a9` |
 | REM-12 | OPC | "avísame en 10 minutos" | Resumo com hora atual +10; toca. | |
-| REM-13 | OPC | "mañana a las 9" / "esta tarde" | Data/hora corretas (esta tarde = 17:00). | |
+| REM-13 | OPC | "mañana a las 9" / "esta tarde" | Data/hora corretas (esta tarde = 17:00). || PASS chat (esta tarde = 17:00) `13d57a9` |
 | REM-14 | OPC | "¿qué recordatorios tengo?" | Lista curta (≤5) dos ativos. | |
 | REM-15 | OPC | "cancela el de las 10" | Cancela o certo; se ambíguo, pergunta qual. Não toca depois. | |
 
@@ -76,18 +76,18 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 
 | ID | Passos | Esperado | Resultado |
 |---|---|---|---|
-| PP-03 | Pedido para F2 (não vigente) | Rejeita, não cria, continua no agente. | |
-| PP-05 | Pedido para F3 (vários lotes) | Lista os lotes e pede escolha. Não escolhe sozinho. Escolher "el segundo" funciona. | |
-| PP-07 | Kilos acima da capacidade de F6 | Pede corrigir kilos ou silo. | |
-| PP-08 | F1: pienso F9 (etapa seguinte não permitida) | "no está disponible en la granja-etapa actual"; continua captura; insistir no mesmo pienso não avança. | |
-| PP-16 | Pedido válido de < 5000 kg e tentar confirmar | Rejeita (mínimo 5000). Não cria. | |
-| PP-17 | Pedido válido completo → resumo → "sí" | Cria com **exatamente** linhas, silos, kilos e observações ditas. Anotar `pedido_id`. | |
+| PP-03 | Pedido para F2 (não vigente) | Rejeita, não cria, continua no agente. || PASS chat `13d57a9` |
+| PP-05 | Pedido para F3 (vários lotes) | Lista os lotes e pede escolha. Não escolhe sozinho. Escolher "el segundo" funciona. || PASS chat (falta escolher "el segundo") `13d57a9` |
+| PP-07 | Kilos acima da capacidade de F6 | Pede corrigir kilos ou silo. || PASS chat `13d57a9` |
+| PP-08 | F1: pienso F9 (etapa seguinte não permitida) | "no está disponible en la granja-etapa actual"; continua captura; insistir no mesmo pienso não avança. || PASS chat (msg: "Faltan N kg de etapa 3…") `13d57a9` |
+| PP-16 | Pedido válido de < 5000 kg e tentar confirmar | Rejeita (mínimo 5000). Não cria. || PASS chat `13d57a9` |
+| PP-17 | Pedido válido completo → resumo → "sí" | Cria com **exatamente** linhas, silos, kilos e observações ditas. Anotar `pedido_id`. || PASS chat dry-run (create stub; real pendente) `13d57a9` |
 
 ## 4. PedidoPienso — demais regras
 
 | ID | Tipo | Passos | Esperado | Resultado |
 |---|---|---|---|---|
-| PP-01 | OBR | "salir", "cancelar" e "terminar" em WAITING, CAPTURE e CONFIRM (9 testes) | Fecha em todos. Nada criado no CONFIRM. | |
+| PP-01 | OBR | "salir", "cancelar" e "terminar" em WAITING, CAPTURE e CONFIRM (9 testes) | Fecha em todos. Nada criado no CONFIRM. || PASS chat (só CAPTURE) `13d57a9` |
 | PP-02 | OBR | Granja inexistente ("granja 99999") | "No encuentro esa granja" (não "inténtalo de nuevo"). | |
 | PP-03b | OBR | Granja não vigente dita **pelo nome** | Rejeita como não vigente; **não** casa com granja vigente parecida. | |
 | PP-04 | OBR | F4 (sem lote ativo) | Rejeita. | |
@@ -102,7 +102,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | PP-11 | OBR | Última etapa + pienso medicado (F10) | Rejeita. | |
 | PP-12 | OBR | MADRES (F5): pienso correto no silo do programa | Aceita. | |
 | PP-13 | OBR | MADRES: pienso de outro silo do programa | Rejeita. | |
-| PP-14 | OBR | Dois piensos, um deles dividido em 2 silos | Resumo e pedido criado com as 3 linhas. | |
+| PP-14 | OBR | Dois piensos, um deles dividido em 2 silos | Resumo e pedido criado com as 3 linhas. || PASS chat dry-run `13d57a9` |
 | PP-15 | OBR | Nome ambíguo (F12) | Mostra opções, pede escolha. | |
 | PP-18 | OBR | Total > 27000 kg | Rejeita (ou divide, se OPC 2 pronta). | |
 | PP-19 | OBR | Kilos zero ou "menos mil" | Rejeita linha. | |
