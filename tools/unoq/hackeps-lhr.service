@@ -1,0 +1,13 @@
+# Farmer's page on a localhost.run URL (some networks block *.ngrok-free.app). See lhr.sh.
+[Unit]
+Description=HackEPS localhost.run tunnel for the farmer page
+After=network-online.target hackeps-app.service
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/hackeps/tools/unoq/lhr.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
