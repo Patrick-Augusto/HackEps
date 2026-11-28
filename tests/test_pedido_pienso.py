@@ -456,6 +456,25 @@ class GuidedFlowTest(unittest.TestCase):
             out, _ = turn("x", llm("PP_CAPTURE", pedido("0001", ("CC-21", [(k, 1)]))), prev=capture["agent_state"])
             self.assertIn("puedes pedir de 5000 a 5900 kg", out["reply"], k)
 
+    def test_silo_with_two_feeds_asks_which(self):
+        # Datos reales: 0006 silo 2 y 0011 silo 4 llevan dos piensos. Sin pienso se pregunta cuál,
+        # sin repetir silo ni kilos, y la respuesta completa el pedido conservando lo dicho.
+        for granja, silo, piensos in (("0006", 2, "CM-30 o CM-20"), ("0011", 4, "CM-40 o CM-30")):
+            out, api = turn("6000 al silo {}".format(silo), llm("PP_CAPTURE", pedido(granja, ("", [(6000, silo)]))))
+            self.assertEqual(out["reply"], "¿{} para el silo {}?".format(piensos, silo))
+            linea = out["agent_state"]["ModelParms"]["Pedido"][0]["Lineas"][0]
+            self.assertEqual(linea["LineasPienso"], [{"Kilos": "6000", "Silo": str(silo)}])
+            elegido = piensos.split(" o ")[0]
+            out, _ = turn(elegido, llm("PP_CAPTURE", pedido(granja, (elegido, [(6000, silo)]))),
+                          prev=out["agent_state"])
+            self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM", out["reply"])
+            self.assertEqual(api["created"], [])
+
+    def test_silo_with_one_feed_uses_it(self):
+        res = check(pedido("0006", ("", [(6000, 1)])))
+        self.assertEqual(code(res), "OK", res["problem"])
+        self.assertEqual(res["pedido"]["Lineas"][0]["Pienso"], "CM-20")
+
 
 if __name__ == "__main__":
     unittest.main()
