@@ -81,7 +81,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | PP-07 | Kilos acima da capacidade de F6 | Pede corrigir kilos ou silo. || PASS chat `13d57a9` |
 | PP-08 | F1: pienso F9 (etapa seguinte não permitida) | "no está disponible en la granja-etapa actual"; continua captura; insistir no mesmo pienso não avança. || PASS chat (msg: "Faltan N kg de etapa 3…") `13d57a9` |
 | PP-16 | Pedido válido de < 5000 kg e tentar confirmar | Rejeita (mínimo 5000). Não cria. || PASS chat `13d57a9` |
-| PP-17 | Pedido válido completo → resumo → "sí" | Cria com **exatamente** linhas, silos, kilos e observações ditas. Anotar `pedido_id`. || PASS chat dry-run (create stub; real pendente) `13d57a9` |
+| PP-17 | Pedido válido completo → resumo → "sí" | Cria com **exatamente** linhas, silos, kilos e observações ditas. Anotar `pedido_id`. || PASS real (28/11 17:1x, commit 8318720): granja 0001, CC-21 5000 kg silo 1 → resumo em linhas → "sí" → **pedido 29**, conversa fechada. |
 
 ## 4. PedidoPienso — demais regras
 
@@ -113,7 +113,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | PP-22 | OBR | Matching por voz: código ("granja nueve"), nome, "silo dos", "pienso crecimiento treinta y uno" | Resolve para códigos oficiais (ver no `[estado]` do chat.py). | |
 | PP-23 | OPC | Após validar granja | Mostra etapa, pienso principal e pendente (Prevista − Real). | |
 | PP-24 | OPC | Data de entrega: antes/depois das 13:00, sexta, "el día 25", sábado | Conforme regra opcional 6, formato `YYYYMMDD`. | |
-| PP-25 | OPC | > 27000 kg com divisão | Gera N pedidos, cada um 5000–27000 e válido. | |
+| PP-25 | OPC | > 27000 kg com divisão | Gera N pedidos, cada um 5000–27000 e válido. | PASS real (28/11, commit 8318720): granja 0001, CC-31 12000 S1 + 9000 S2 + 9000 S3 = 30000 kg → "En 2 pedidos: 15000 + 15000 kg" → "sí" → **pedidos 30, 31**. |
 | PP-26 | OPC | Pienso secundário na etapa certa / errada | Aceita / rejeita; quantidade ≤ Prevista − Real. | |
 | PP-27 | OPC | "¿qué granjas tengo?", "silos de la 9", "programa de la 9" | Lista curta, sem criar nada. | |
 
@@ -137,6 +137,8 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 |---|---|---|---|
 | 2d7d1c7 | S07 e2e (≈REM-03 com texto) | reminder 40 | Criado via `/agent` com LLM real p/ 28/11 15:17; serial do relógio: "Reminder recibido: 40", tono1 em loop, `shown -> 200`. Fuso ok; `/sounds/` intacto após partição OTA. |
 | PR #4 | REG-07 | reminder 57 | "Prueba" p/ 28/11 16:57, tono1; tocou e foi fechado com PWR (`dismiss -> 200`), já fechado no Brain. |
+| 8318720 | PP-17 (real) | pedido 29 | granja 0001, lote 03, CC-21 5000 kg silo 1, entrega 30/11. Autorizado pelo Patrick. |
+| 8318720 | PP-25 (real, divisão) | pedidos 30, 31 | granja 0001, lote 03, CC-31 30000 kg em 2 pedidos de 15000. Autorizado pelo Patrick. |
 
 ## 7. Template de bug
 
