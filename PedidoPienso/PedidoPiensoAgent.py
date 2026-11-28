@@ -2,13 +2,30 @@ import copy
 
 from PedidoPienso.pp_matching import norm, resolve
 from PedidoPienso.pp_rules import (
-    default_pedido, flatten_lines, fmt_kg, resumen, validate_pedido,
+    KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, default_pedido, flatten_lines, fmt_kg, resumen, validate_pedido,
 )
 
 # Respuestas cortas que deciden el flujo sin depender del LLM.
 EXIT_WORDS = {"salir", "sal", "cancelar", "cancela", "terminar", "termina", "adios", "fin", "salir del agente"}
 YES_WORDS = {"si", "si confirmo", "confirmo", "confirma", "vale", "adelante", "ok", "de acuerdo", "si adelante", "correcto"}
 NO_WORDS = {"no", "no gracias", "espera"}
+# "Hazlo tú": aceptan la propuesta del agente aunque no la haya ofrecido aún ("pide lo que falta").
+ACCEPT_HINTS = ("lo que falta", "lo que haga falta", "sugier", "propon", "propuesta", "aprob", "aprueb",
+                "preparal", "hazlo", "recomiend", "lo que digas", "lo que veas")
+YES_FIRST = {"si", "vale", "ok", "venga", "perfecto", "dale", "adelante", "claro"}
+QUESTION_FIRST = {"que", "cual", "cuanto", "cuantos", "cuanta", "como", "donde", "cuando"}
+
+
+def _acepta(original, ofrecida):
+    """Un "sí" solo acepta si el turno anterior ofreció una propuesta. Nunca acepta una pregunta
+    ("¿qué me sugieres?") ni un "sí" con datos propios ("sí, 6000 en el silo 2": manda lo que dijo)."""
+    texto = norm(original)
+    palabras = texto.split()
+    if not palabras or palabras[0] == "no" or "?" in original or palabras[0] in QUESTION_FIRST:
+        return False
+    if any(h in texto for h in ACCEPT_HINTS):
+        return True
+    return ofrecida and palabras[0] in YES_FIRST and not any(c.isdigit() for c in texto)
 
 
 def _cinco(items, sep=", "):
@@ -25,6 +42,7 @@ class PedidoPiensoAgent:
         "PP_INFO_SILOS",
         "PP_INFO_PROGRAM",
         "PP_INFO_PEDIDO",
+        "PP_INFO_LIMITES",
     }
     VALID_STATES = {
         "PP_WAITING_REQUEST",
@@ -35,6 +53,7 @@ class PedidoPiensoAgent:
         "PP_INFO_SILOS",
         "PP_INFO_PROGRAM",
         "PP_INFO_PEDIDO",
+        "PP_INFO_LIMITES",
         "PP_EXIT",
     }
 
@@ -174,6 +193,8 @@ class PedidoPiensoAgent:
         if propuesto in self.INFO_STATES:
             if not pedidos:
                 self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
+            if prev.get("Sugerencia"):  # una pregunta en medio no retira la propuesta
+                self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
 
         confirmando = prev.get("Estado") == "PP_CONFIRM" and prev.get("Validado") == "Si"
@@ -201,13 +222,28 @@ class PedidoPiensoAgent:
 
         self._validate_and_route(pedidos, crear=False)
 
-    def _validate_and_route(self, pedidos, crear):
+    def _validate_and_route(self, pedidos, crear, en_curso=False):
         resultado = self.validatePedido(pedidos)
-        self.chatGPTResponse["ModelParms"]["Pedido"] = resultado["pedidos"]
+        parms = self.chatGPTResponse["ModelParms"]
+        parms["Pedido"] = resultado["pedidos"]
+        parms.pop("Sugerencia", None)
+        problema = resultado["problem"]
+        sugerencia = (resultado["info"] or {}).get("sugerencia")
+        if not crear and problema and problema["code"] == "MISSING" and problema["campo"] == "Pienso" and sugerencia:
+            if _acepta(self.userMessageText, bool(self._prev_parms().get("Sugerencia"))):
+                # El usuario acepta la propuesta: se valida como si la hubiera dictado (nunca se crea aquí).
+                con_sugerencia = copy.deepcopy(resultado["pedido"])
+                con_sugerencia["Lineas"] = copy.deepcopy(sugerencia)
+                return self._validate_and_route([con_sugerencia], crear=False)
+            parms["Sugerencia"] = sugerencia  # el LLM la ve en el estado previo si el usuario la modifica
         if not resultado["ok"]:
-            problema = resultado["problem"]
             self._set_state("PP_CAPTURE")
-            self.set_message(problema["text"], problema["voice"])
+            texto = problema["text"]
+            if en_curso:
+                p = resultado["pedido"]
+                ya = "Pedido en curso: granja {}{}.".format(p.get("Granja"), ", lote " + p["LoteGranja"] if p.get("LoteGranja") else "")
+                texto = ya + "\n" + texto
+            self.set_message(texto, problema["voice"])
             return
         if crear:
             self._set_state("PP_CREATE", "Si")
@@ -287,11 +323,27 @@ class PedidoPiensoAgent:
                              "Te muestro las granjas en pantalla.")
             return
         if estado == "PP_INFO_PEDIDO":
-            if pedido.get("Lineas") and pedido.get("LoteGranja"):
-                texto, _ = resumen(pedido)
-                self.set_message(texto.rsplit("\n", 1)[0], "Te muestro el pedido en pantalla.")
-            else:
-                self.set_message("Aún no hay pedido completo. ¿Para qué granja?", "Aún no hay pedido completo.")
+            # Brain no deja consultar pedidos ya enviados: se explica y se sigue con el que está en curso.
+            if not pedidos:
+                self.set_message("No hay ningún pedido en curso. Los pedidos ya enviados no los puedo consultar.\n"
+                                 "¿Para qué granja quieres pedir?", "No hay pedido en curso. ¿Para qué granja?")
+                return
+            # Completo -> resumen y "¿Confirmo?"; si no, lo capturado y la siguiente pregunta.
+            self._validate_and_route(pedidos, crear=False, en_curso=True)
+            return
+        if estado == "PP_INFO_LIMITES":
+            filas = ["Mínimo {} kg por pedido.".format(KILOS_MIN_PEDIDO),
+                     "Más de {} kg se reparte en varios pedidos.".format(KILOS_MAX_PEDIDO)]
+            info = self.validatePedido([dict(pedido, Lineas=[])])["info"] if pedido.get("Granja") else None
+            if info:
+                filas.append("Silos de {}: {}.".format(info["granja"], ", ".join(
+                    "{} ({} kg)".format(s, fmt_kg(c)) for s, c in list(info["silos"].items())[:5])))
+                if "objetivo" in info:
+                    filas.insert(0, "Granja {}, etapa {}: {} de {} a {} kg.".format(
+                        info["granja"], info["objetivo"], info["pienso_objetivo"], KILOS_MIN_PEDIDO,
+                        fmt_kg(int(info["hasta_objetivo"]))) if info["sugerencia"] else
+                        "Granja {}: la etapa {} ya no admite otro pedido.".format(info["granja"], info["etapa"]))
+            self.set_message("\n".join(filas), "Mínimo cinco mil kilos por pedido. Te muestro el detalle.")
             return
 
         granja = self._resolve_farm(pedido.get("Granja"))
