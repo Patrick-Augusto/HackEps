@@ -393,10 +393,37 @@ class GuidedFlowTest(unittest.TestCase):
             out, _ = turn(texto, llm("PP_CAPTURE", pedido("0001")), prev=offer)
             self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE", texto)
 
+    def test_questions_and_own_numbers_are_not_acceptance(self):
+        offer, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        offer = offer["agent_state"]
+        for texto in ("¿qué me sugieres?", "que me recomiendas", "sí, 6000 en el silo 2"):
+            out, _ = turn(texto, llm("PP_CAPTURE", pedido("0001")), prev=offer)
+            self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE", texto)
+
+    def test_offer_survives_an_info_question(self):
+        offer, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        info, _ = turn("¿qué silos hay?", llm("PP_INFO_SILOS", []), prev=offer["agent_state"])
+        out, api = turn("vale", llm("PP_CAPTURE", pedido("0001")), prev=info["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertEqual(api["created"], [])
+
     def test_full_stage_proposes_next_stage(self):
         out, _ = turn("granja 9", llm("PP_CAPTURE", pedido("0009")))  # etapa 3: solo admite 2000 kg
         self.assertIn("casi llena", out["reply"])
         self.assertIn("CC-41", out["reply"])
+
+    def test_full_stage_below_min_proposes_mixed_order(self):
+        # PP-10b (review hackeps-79): etapa 3 de 0009 sin mínimo y con solo 1500 kg de hueco
+        data = load_snapshot()
+        row = next(r for r in data["program"]["0009"]["rows"] if str(r["Etapa"]) == "3")
+        row.update(Desvio=1, DesvioInf=1, Real=float(row["Prevista"]) * 0.99 - 1000)
+        res = check(pedido("0009"), fake_pp_api(data))
+        sug = res["info"]["sugerencia"]
+        self.assertEqual([l["Pienso"] for l in sug], ["CC-31", "CC-41"])
+        self.assertIn("mezcla las dos etapas", res["problem"]["text"])
+        mixed = check([dict(pedido("0009")[0], Lineas=sug)], fake_pp_api(data))
+        self.assertEqual(code(mixed), "OK")
+        self.assertEqual(kilos(mixed["pedido"]), KILOS_MIN_PEDIDO)
 
     def test_every_proposal_is_a_valid_order(self):
         snap = load_snapshot()

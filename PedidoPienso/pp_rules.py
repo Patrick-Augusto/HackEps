@@ -203,18 +203,30 @@ def _validate(pedidos, pedido, api, ahora, state):
         def cabe(e):  # lo que de verdad cabe en un pedido del pienso de la etapa e
             return max(0.0, min(etapas[e]["max"] - etapas[e]["real"], sum(silos.values())))
         # Etapa casi llena (no admite el mínimo por pedido) y su mínimo alcanzado: se propone la siguiente.
-        objetivo = actual
-        if cabe(actual) < KILOS_MIN_PEDIDO and actual + 1 in etapas and principal["real"] >= principal["min"]:
-            objetivo = actual + 1
+        objetivo, sugerencia = actual, None
+        siguiente = actual + 1 if actual + 1 in etapas else None
+        if cabe(actual) >= KILOS_MIN_PEDIDO:
+            sugerencia = _sugerir(principal["pienso"], principal["prevista"] - principal["real"], cabe(actual), silos)
+        elif siguiente and principal["real"] >= principal["min"]:
+            objetivo = siguiente
+            sugerencia = _sugerir(etapas[siguiente]["pienso"], etapas[siguiente]["prevista"] - etapas[siguiente]["real"],
+                                  cabe(siguiente), silos)
+        elif siguiente and principal["min"] - principal["real"] <= cabe(actual):
+            # Mínimo de la etapa sin alcanzar y no cabe un pedido entero: pedido mixto (PP-10b). Lo justo
+            # del pienso actual para llegar a su mínimo y el resto, hasta 5000, del de la etapa siguiente.
+            objetivo = siguiente
+            actual_k = math.ceil(principal["min"] - principal["real"])
+            sugerencia = _mixto([(principal["pienso"], actual_k),
+                                 (etapas[siguiente]["pienso"], KILOS_MIN_PEDIDO - actual_k)],
+                                cabe(siguiente), silos)
         dest = etapas[objetivo]
-        pendiente = max(0.0, dest["prevista"] - dest["real"])  # solo orienta la propuesta
         state["info"] = {
             "granja": granja, "silos": silos,
             "etapa": actual, "pienso_principal": principal["pienso"], "descripcion": principal["descripcion"],
             "pendiente": max(0.0, principal["prevista"] - principal["real"]), "hasta": cabe(actual),
             "siguiente": etapas.get(actual + 1, {}).get("pienso"),
             "objetivo": objetivo, "pienso_objetivo": dest["pienso"], "hasta_objetivo": cabe(objetivo),
-            "sugerencia": _sugerir(dest["pienso"], pendiente, cabe(objetivo), silos),
+            "sugerencia": sugerencia,
         }
 
     # --- Lineas: pienso oficial y compatible con el circuito/etapa
@@ -412,18 +424,30 @@ def _sugerir(pienso, pendiente, hasta, silos):
     if hasta < KILOS_MIN_PEDIDO:
         return None
     # ponytail: como mucho un pedido (27000); más se pide aparte o lo divide validate_pedido
-    kilos = min(math.floor(hasta), KILOS_MAX_PEDIDO, max(KILOS_MIN_PEDIDO, math.ceil(pendiente / 100) * 100))
-    cabe = [s for s in silos if silos[s] >= kilos]
-    if cabe:
-        partes = [(kilos, cabe[0])]
-    else:
+    kilos = min(math.floor(hasta), KILOS_MAX_PEDIDO, max(KILOS_MIN_PEDIDO, math.ceil(max(0.0, pendiente) / 100) * 100))
+    return _mixto([(pienso, kilos)], hasta, silos)
+
+
+def _mixto(piezas, hasta_ultima, silos):
+    """[(pienso, kilos)] -> Lineas, repartiendo en silos (uno si cabe, si no los más grandes) sin pasar
+    su capacidad. None si no cabe o la última pieza supera lo que admite su etapa."""
+    if piezas[-1][1] > hasta_ultima:
+        return None
+    libre, lineas = dict(silos), []
+    for pienso, kilos in piezas:
+        cabe = [s for s in libre if libre[s] >= kilos]
+        orden = cabe[:1] or sorted(libre, key=lambda s: -libre[s])
         partes, falta = [], kilos
-        for s in sorted(silos, key=lambda s: -silos[s]):
-            toma = min(falta, silos[s])
+        for s in orden:
+            toma = min(falta, libre[s])
             if toma > 0:
-                partes.append((toma, s))
+                partes.append({"Kilos": fmt_kg(toma), "Silo": s})
+                libre[s] -= toma
                 falta -= toma
-    return [{"Pienso": pienso, "LineasPienso": [{"Kilos": fmt_kg(k), "Silo": s} for k, s in partes]}]
+        if falta > 0:
+            return None
+        lineas.append({"Pienso": pienso, "LineasPienso": partes})
+    return lineas
 
 
 def _rango(info):
@@ -434,6 +458,9 @@ def _rango(info):
 
 
 def sugerencia_texto(sugerencia):
+    if len(sugerencia) > 1:  # mixto: nombra cada pienso
+        return " + ".join("{} {} kg silo {}".format(l["Pienso"], lp["Kilos"], lp["Silo"])
+                          for l in sugerencia for lp in l["LineasPienso"])
     partes = sugerencia[0]["LineasPienso"]
     if len(partes) == 1:
         return "{} kg en silo {}".format(partes[0]["Kilos"], partes[0]["Silo"])
@@ -459,7 +486,11 @@ def _pregunta_pienso(info):
     if not sug:
         return ("{}\nNo admite el mínimo de 5000 kg por pedido.".format(cabecera),
                 "Esta etapa no admite un pedido más.")
-    kilos = fmt_kg(sum(float(lp["Kilos"]) for lp in sug[0]["LineasPienso"]))
+    kilos = fmt_kg(sum(float(lp["Kilos"]) for l in sug for lp in l["LineasPienso"]))
+    if len(sug) > 1:
+        return ("{}\nPara llegar a {} kg, mezcla las dos etapas.\nTe propongo {}.\n¿Lo preparo? Di sí, o dime kilos y silo.".format(
+                    cabecera, KILOS_MIN_PEDIDO, sugerencia_texto(sug)),
+                "Te propongo un pedido mixto de {} kilos. ¿Lo preparo?".format(kilos))
     return ("{}\nPuedes pedir de {} a {} kg.\nTe propongo {}.\n¿Lo preparo? Di sí, o dime kilos y silo.".format(
                 cabecera, KILOS_MIN_PEDIDO, fmt_kg(math.floor(info["hasta_objetivo"])), sugerencia_texto(sug)),
             "Te propongo {} kilos de {}. ¿Lo preparo?".format(kilos, info["pienso_objetivo"]))

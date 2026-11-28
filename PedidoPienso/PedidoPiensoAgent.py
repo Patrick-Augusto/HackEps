@@ -13,16 +13,19 @@ NO_WORDS = {"no", "no gracias", "espera"}
 ACCEPT_HINTS = ("lo que falta", "lo que haga falta", "sugier", "propon", "propuesta", "aprob", "aprueb",
                 "preparal", "hazlo", "recomiend", "lo que digas", "lo que veas")
 YES_FIRST = {"si", "vale", "ok", "venga", "perfecto", "dale", "adelante", "claro"}
+QUESTION_FIRST = {"que", "cual", "cuanto", "cuantos", "cuanta", "como", "donde", "cuando"}
 
 
-def _acepta(texto, ofrecida):
-    """texto ya normalizado. Un "sí" solo acepta si el turno anterior ofreció una propuesta."""
+def _acepta(original, ofrecida):
+    """Un "sí" solo acepta si el turno anterior ofreció una propuesta. Nunca acepta una pregunta
+    ("¿qué me sugieres?") ni un "sí" con datos propios ("sí, 6000 en el silo 2": manda lo que dijo)."""
+    texto = norm(original)
     palabras = texto.split()
-    if not palabras or palabras[0] == "no":
+    if not palabras or palabras[0] == "no" or "?" in original or palabras[0] in QUESTION_FIRST:
         return False
     if any(h in texto for h in ACCEPT_HINTS):
         return True
-    return ofrecida and palabras[0] in YES_FIRST
+    return ofrecida and palabras[0] in YES_FIRST and not any(c.isdigit() for c in texto)
 
 
 def _cinco(items, sep=", "):
@@ -190,6 +193,8 @@ class PedidoPiensoAgent:
         if propuesto in self.INFO_STATES:
             if not pedidos:
                 self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
+            if prev.get("Sugerencia"):  # una pregunta en medio no retira la propuesta
+                self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
 
         confirmando = prev.get("Estado") == "PP_CONFIRM" and prev.get("Validado") == "Si"
@@ -225,7 +230,7 @@ class PedidoPiensoAgent:
         problema = resultado["problem"]
         sugerencia = (resultado["info"] or {}).get("sugerencia")
         if not crear and problema and problema["code"] == "MISSING" and problema["campo"] == "Pienso" and sugerencia:
-            if _acepta(norm(self.userMessageText), bool(self._prev_parms().get("Sugerencia"))):
+            if _acepta(self.userMessageText, bool(self._prev_parms().get("Sugerencia"))):
                 # El usuario acepta la propuesta: se valida como si la hubiera dictado (nunca se crea aquí).
                 con_sugerencia = copy.deepcopy(resultado["pedido"])
                 con_sugerencia["Lineas"] = copy.deepcopy(sugerencia)
