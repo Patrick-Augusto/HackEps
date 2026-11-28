@@ -122,7 +122,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | ID | Passos | Esperado | Resultado |
 |---|---|---|---|
 | REG-01 | Frase sem sentido / ruído | Pede repetir. Nunca "Error interno". | |
-| REG-02 | Cancelar gravação com PWR durante "Grabando..." | Nada enviado. | |
+| REG-02 | Cancelar gravação com PWR durante "Grabando..." | Nada enviado. | PASS (28/11, relógio, Patrick): BOOT → faixa azul → PWR → "Grabación cancelada", nada enviado. |
 | REG-03 | Recordatorio → "salir" → pedido → "salir" → recordatorio | Troca de agente funciona nos dois sentidos. | |
 | REG-04 | Conversa longa (8+ mensagens corrigindo pedido) | Pedido não perde linhas antigas. | |
 | REG-05 | Coberto por teste automático (`fake_*_api(fail=...)`): helper do Brain falha → mensagem curta, estado preservado. Falha do LLM/transporte devolve 500 do `app.py` (não editável) → **fora de escopo**, não bloqueia o M3. | — | |
