@@ -6,7 +6,7 @@
 <title>Reloj raton4 · pantallas</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=VT323&family=Archivo:wght@400;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=Archivo:wght@400;600&display=swap" rel="stylesheet">
 <style>
   /* Watch tokens: only colors the AMOLED firmware can draw as RGB565. */
   :root {
@@ -59,37 +59,40 @@
   .screen {
     position: relative; width: 100%; height: 100%; overflow: hidden;
     background: var(--ink); border-radius: 38px; color: var(--chalk);
-    font-family: "VT323", monospace;
+    font-family: "Barlow Semi Condensed", sans-serif; font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
   .px { position: absolute; }
   /* Native GFX font: text size N = 6N px advance, 8N px line. */
-  .t2 { font-size: calc(16px * var(--s) * 1.25); line-height: calc(16px * var(--s) * 1.25); }
-  .t3 { font-size: calc(24px * var(--s) * 1.25); line-height: calc(26px * var(--s) * 1.25); }
-  .t4 { font-size: calc(32px * var(--s) * 1.25); line-height: calc(34px * var(--s) * 1.25); }
-  .t12 { font-size: calc(96px * var(--s) * 1.25); line-height: 1; letter-spacing: -0.02em; }
+  .t2 { font-size: calc(22px * var(--s)); line-height: calc(26px * var(--s)); font-weight: 600; }
+  .t3 { font-size: calc(30px * var(--s)); line-height: calc(36px * var(--s)); }
+  .t4 { font-size: calc(42px * var(--s)); line-height: calc(46px * var(--s)); font-weight: 700; }
+  .t12 { font-size: calc(132px * var(--s)); line-height: 1; font-weight: 600; letter-spacing: -0.03em; }
 
   .top { left: 0; right: 0; top: 0; height: calc(52px * var(--s)); display: flex; align-items: center;
          justify-content: space-between; padding: 0 calc(34px * var(--s)); }
-  .dot { display: inline-block; width: calc(12px * var(--s)); height: calc(12px * var(--s));
+  .dot { display: inline-block; width: calc(12px * var(--s)); height: calc(12px * var(--s)); border-radius: 50%;
          background: var(--field); margin-right: calc(8px * var(--s)); vertical-align: middle; }
 
   /* Silo gauge: the one memorable element. Fill level = progress or battery. */
-  .silo { position: absolute; border: calc(4px * var(--s)) solid var(--chalk); border-top-width: 0; }
+  .silo { position: absolute; border: calc(4px * var(--s)) solid var(--chalk); border-top-width: 0;
+          border-radius: 0 0 calc(14px * var(--s)) calc(14px * var(--s)); overflow: visible; }
   .silo::before { /* roof */
     content: ""; position: absolute; left: calc(-4px * var(--s)); right: calc(-4px * var(--s));
     top: calc(-14px * var(--s)); height: calc(14px * var(--s)); background: var(--chalk);
-    clip-path: polygon(10% 0, 90% 0, 100% 100%, 0 100%);
+    border-radius: 50% 50% 0 0 / 100% 100% 0 0;
   }
-  .silo i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--level, var(--field)); }
+  .silo i { position: absolute; left: calc(4px * var(--s)); right: calc(4px * var(--s)); bottom: calc(4px * var(--s));
+            max-height: calc(100% - 8px * var(--s)); border-radius: calc(8px * var(--s)); background: var(--level, var(--field)); }
   .silo.small { width: calc(26px * var(--s)); height: calc(30px * var(--s)); border-width: 0 calc(3px * var(--s)) calc(3px * var(--s)); }
   .silo.small::before { top: calc(-9px * var(--s)); height: calc(9px * var(--s)); left: calc(-3px * var(--s)); right: calc(-3px * var(--s)); }
 
   .bar { left: calc(24px * var(--s)); right: calc(24px * var(--s)); bottom: calc(24px * var(--s));
-         height: calc(46px * var(--s)); background: var(--soil); border-radius: calc(10px * var(--s));
+         height: calc(54px * var(--s)); background: var(--soil); border-radius: calc(27px * var(--s));
          display: flex; align-items: center; justify-content: center; gap: calc(20px * var(--s)); }
 
   .bubble { left: calc(18px * var(--s)); right: calc(18px * var(--s)); padding: calc(14px * var(--s)) calc(18px * var(--s));
-            border-radius: calc(12px * var(--s)); white-space: pre; }
+            border-radius: calc(22px * var(--s)); white-space: pre; }
   .me { background: var(--soil); color: var(--dust); margin-left: calc(60px * var(--s)); }
   .bot { background: var(--reply); }
 
@@ -102,7 +105,7 @@
 <body>
 <header>
   <h1>Pantallas del reloj raton4</h1>
-  <p>Propuesta para <code>watch_ui.cpp</code>, a tamaño real 410×502. La fuente imita la fuente nativa del firmware y todas las formas se pueden dibujar con <code>fillRect</code> / <code>fillRoundRect</code>. El silo es el único elemento propio: se llena mientras el reloj envía y piensa, y marca la batería en reposo.</p>
+  <p>Propuesta para <code>watch_ui.cpp</code>, a tamaño real 410×502. Tipografía Barlow Semi Condensed (familia DIN, la de los paneles de tractor), convertida a GFXfont para el firmware; formas con <code>fillRoundRect</code>, <code>fillCircle</code> y <code>fillArc</code>. En el reloj la fuente es de 1 bit: nítida en tamaños grandes, algo dentada en texto pequeño. El silo es el único elemento propio: se llena mientras el reloj envía y piensa, y marca la batería en reposo.</p>
 </header>
 
 <div class="grid">
@@ -113,9 +116,9 @@
         <span><span class="dot"></span>Conectado</span>
         <span>82% <span class="silo small" style="position:relative;display:inline-block;vertical-align:middle;margin-left:calc(6px*var(--s));top:calc(2px*var(--s))"><i style="height:82%"></i></span></span>
       </div>
-      <div class="px t12" style="left:calc(34px*var(--s));top:calc(110px*var(--s))">15:42</div>
-      <div class="px t3" style="left:calc(36px*var(--s));top:calc(230px*var(--s));color:var(--dust)">sábado 28 nov</div>
-      <div class="px t3" style="left:calc(36px*var(--s));top:calc(300px*var(--s));color:var(--straw)">17:00 Revisar silo 2</div>
+      <div class="px t12" style="left:calc(32px*var(--s));top:calc(96px*var(--s))">15:42</div>
+      <div class="px t3" style="left:calc(36px*var(--s));top:calc(240px*var(--s));color:var(--dust)">sábado 28 nov</div>
+      <div class="px t3" style="left:calc(36px*var(--s));top:calc(310px*var(--s));color:var(--straw)">17:00 Revisar silo 2</div>
       <div class="px bar t3"><span>BOOT para hablar</span></div>
     </div></div>
     <figcaption><strong>Reposo</strong><span>Hora legible de lejos, estado de conexión, batería y el próximo aviso.</span></figcaption>
@@ -156,8 +159,8 @@ Entrega 30/11</div>
   <figure>
     <div class="watch"><div class="screen" style="background:var(--straw);color:var(--ink)">
       <div class="px t3" style="left:calc(36px*var(--s));top:calc(60px*var(--s))">Aviso</div>
-      <div class="px t12" style="left:calc(34px*var(--s));top:calc(110px*var(--s))">17:00</div>
-      <div class="px t4" style="left:calc(36px*var(--s));top:calc(240px*var(--s))">Revisar silo 2</div>
+      <div class="px t12" style="left:calc(32px*var(--s));top:calc(100px*var(--s))">17:00</div>
+      <div class="px t4" style="left:calc(36px*var(--s));top:calc(250px*var(--s))">Revisar silo 2</div>
       <div class="px bar t3" style="background:var(--ink);color:var(--straw)"><span>PWR para cerrar</span></div>
     </div></div>
     <figcaption><strong>Alarma</strong><span>Pantalla completa en paja, hora enorme y cómo cerrarla.</span></figcaption>
