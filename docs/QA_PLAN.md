@@ -33,18 +33,21 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 
 | Fixture | Para quê | Valor real |
 |---|---|---|
-| F1 Granja ENGORDE vigente, 1 lote ativo | caminho feliz | `34300 - Lleixa Colomé`? (confirmar tipo) |
-| F2 Granja não vigente | PP-03 | |
-| F3 Granja com vários lotes ativos | PP-05 | |
-| F4 Granja sem lote ativo | PP-04 | |
-| F5 Granja MADRES vigente | PP-12/13 | |
-| F6 Silo de F1 + capacidade | PP-07 | |
-| F7 Silo que NÃO é de F1 | PP-06 | |
-| F8 Etapa atual de F1, pienso principal, Prevista/Real/DesvioInf/Desvio | PP-08..11 | |
-| F9 Pienso de etapa ≠ atual (ENGORDE) | PP-08 | |
-| F10 Pienso medicado da última etapa | PP-11 | |
-| F11 Pienso MADRES (Etapa null) | PP-09 | |
-| F12 Duas granjas de nome parecido | PP-15 | |
+| F1 Granja ENGORDE vigente, 1 lote ativo | caminho feliz | `0001` Los Almendros, lote `03` |
+| F2 Granja não vigente | PP-03 | `0007` La Dehesilla (também `0010` El Pinar, `0012` Valle Verde) |
+| F3 Granja com vários lotes ativos | PP-05 | `0002` El Robledal, lotes `02` e `03` |
+| F4 Granja sem lote ativo | PP-04 | `0004` La Pradera |
+| F5 Granja MADRES vigente | PP-12/13 | `0003` Can Rovira; programa silo→pienso: 1→CM-20, 2→CM-30, 3→CM-40 |
+| F6 Silo de F1 + capacidade | PP-07 | silo 1 = 12000, silo 2 = 9000, silo 3 = 10000 kg |
+| F7 Silo que NÃO é de F1 | PP-06 | silo `4` |
+| F8 Etapa atual de F1, pienso principal, Prevista/Real/DesvioInf/Desvio | PP-08..11 | etapa 2, `CC-21`, Prevista 12000, Real 9100 → mín 9000 (já atingido: etapa 3 liberada), máx 15000 (restam 5900) |
+| F9 Pienso de etapa ≠ atual (ENGORDE) | PP-08 | `CL-02` (etapa 1, anterior), `CC-41` (etapa 4); `CC-31` é a etapa 3, permitida |
+| F10 Pienso medicado da última etapa | PP-11 | `CL-03` (etapa 4) |
+| F11 Pienso MADRES (Etapa null) | PP-09 | `CM-20`, `CM-30`, `CM-40` |
+| F12 Duas granjas de nome parecido | PP-15 | `0001` Los Almendros / `0009` Los Olivos ("granja los"); `0005` El Encinar / `0010` El Pinar |
+
+> Gerado com `python tools/fixtures.py` em 2026-11-28 (dados ao vivo = `tests/brain_snapshot.json`).
+> Formatos reais: código de granja com 4 dígitos (`0001`); `Silo` e `Etapa` vêm como **string**.
 
 ---
 
