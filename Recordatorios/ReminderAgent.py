@@ -1,3 +1,53 @@
+import re
+import unicodedata
+from datetime import datetime
+
+try:
+    from zoneinfo import ZoneInfo
+
+    SPAIN_TZ = ZoneInfo("Europe/Madrid")
+except Exception:  # ponytail: no tz database, fall back to the laptop clock
+    SPAIN_TZ = None
+
+
+DATE_FORMATS = ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%y", "%d/%m/%y")
+TIME_FORMATS = ("%H:%M", "%H:%M:%S", "%H.%M", "%Hh%M", "%H")
+EXIT_WORDS = {
+    "salir", "sal", "salte", "terminar", "termina", "terminado", "fin", "adios",
+    "cancelar", "cancela", "cerrar", "cierra", "exit", "nada", "nada mas", "ya esta",
+}
+TONE_WORDS = {"1": "tono1", "uno": "tono1", "2": "tono2", "dos": "tono2", "3": "tono3", "tres": "tono3"}
+MAX_TEXT_LENGTH = 120
+LIST_LIMIT = 5
+
+
+def now_spain():
+    """Current Spanish wall-clock time as a naive datetime (the watch runs on CET/CEST)."""
+    if SPAIN_TZ is None:
+        return datetime.now()
+    return datetime.now(SPAIN_TZ).replace(tzinfo=None)
+
+
+def plain_text(value):
+    """Lowercase, no accents, no punctuation: for keyword matching only."""
+    text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9 ]+", " ", text.lower()).strip()
+
+
+def parse_with(value, formats):
+    value = str(value or "").strip()
+    for fmt in formats:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def format_when(moment):
+    return moment.strftime("%d/%m/%Y %H:%M")
+
+
 class ReminderAgent:
     AGENT_NAME = "Recordatorios"
     EXIT_STATES = {"REM_EXIT"}
@@ -61,60 +111,262 @@ class ReminderAgent:
     def set_llm_response(self, llm_response):
         self.chatGPTResponse = llm_response
 
+    # ------------------------------------------------------------------ helpers
+
+    def log(self, message, *args):
+        if self.logger:
+            self.logger.info("[Recordatorios] " + message, *args)
+
+    def previous_parms(self):
+        parms = self.prevState.get("ModelParms")
+        return parms if isinstance(parms, dict) else {}
+
+    def normalize_tone(self, tone):
+        tone = plain_text(tone).replace(" ", "")
+        if tone in self.VALID_TONES:
+            return tone
+        return TONE_WORDS.get(tone.replace("tono", ""), "tono1")
+
+    def normalize_reminder(self, reminder):
+        reminder = reminder if isinstance(reminder, dict) else {}
+        return {
+            "ReminderId": str(reminder.get("ReminderId") or "").strip(),
+            "Texto": str(reminder.get("Texto") or "").strip()[:MAX_TEXT_LENGTH],
+            "Fecha": str(reminder.get("Fecha") or "").strip(),
+            "Hora": str(reminder.get("Hora") or "").strip(),
+            "Tono": self.normalize_tone(reminder.get("Tono")),
+        }
+
+    def is_exit_request(self):
+        text = plain_text(self.userMessageText)
+        return text in EXIT_WORDS or text.startswith("salir")
+
+    def summary(self, reminder, moment):
+        what = f'"{reminder["Texto"]}"' if reminder["Texto"] else "Alarma sin texto"
+        return f"{what} el {format_when(moment)} ({reminder['Tono']}). ¿Lo creo?"
+
+    # ---------------------------------------------------------------- contract
+
     def validateResponse(self):
-        raise NotImplementedError(
-            "Implementa validateResponse para validar datos y estados."
+        llm = self.chatGPTResponse if isinstance(self.chatGPTResponse, dict) else {}
+        llm_parms = llm.get("ModelParms") if isinstance(llm.get("ModelParms"), dict) else {}
+        prev_parms = self.previous_parms()
+
+        proposed = str(llm_parms.get("Estado") or "").strip().upper()
+        if proposed not in self.VALID_STATES:
+            proposed = "REM_CAPTURE" if llm_parms.get("Reminder") else "REM_WAITING_REQUEST"
+
+        reminder = self.normalize_reminder(llm_parms.get("Reminder", prev_parms.get("Reminder")))
+        lista = prev_parms.get("Lista") if isinstance(prev_parms.get("Lista"), list) else []
+
+        # Rebuild the state from scratch: only our normalized fields survive.
+        self.chatGPTResponse = {
+            "ModelName": self.AGENT_NAME,
+            "ModelParms": {"Estado": proposed, "Validado": "No", "Reminder": reminder, "Lista": lista},
+            "Message_text": str(llm.get("Message_text") or "").strip(),
+            "Message_voice": str(llm.get("Message_voice") or "").strip(),
+        }
+        parms = self.chatGPTResponse["ModelParms"]
+
+        if self.is_exit_request() or proposed == "REM_EXIT":
+            parms["Estado"] = "REM_EXIT"
+            self.set_message("Saliendo de recordatorios.", "Hasta luego.")
+            return
+
+        if proposed in ("REM_INFO_LIST", "REM_CANCEL"):
+            return  # resolved against Brain in processResponse
+
+        validation = self.validateReminder(reminder)
+        has_data = bool(reminder["Fecha"] or reminder["Hora"] or reminder["Texto"])
+
+        if not validation["ok"]:
+            parms["Estado"] = "REM_CAPTURE" if has_data else "REM_WAITING_REQUEST"
+            if has_data or not self.chatGPTResponse["Message_text"]:
+                self.set_message(validation["error"], validation["voice"])
+            return
+
+        prev_reminder = self.normalize_reminder(prev_parms.get("Reminder"))
+        same_as_confirmed = (
+            str(prev_parms.get("Estado")) == "REM_CONFIRM"
+            and self.validateReminder(prev_reminder).get("scheduled_at") == validation["scheduled_at"]
+            and prev_reminder["Texto"] == reminder["Texto"]
+            and prev_reminder["Tono"] == reminder["Tono"]
         )
 
-    def processResponse(self):
-        raise NotImplementedError(
-            "Implementa processResponse para procesar datos."
-        )
+        if proposed == "REM_CREATE" and same_as_confirmed:
+            parms["Estado"] = "REM_CREATE"
+            parms["Validado"] = "Si"
+            return
+
+        if proposed == "REM_CAPTURE" and same_as_confirmed:
+            # User said "no" to an unchanged summary: ask what to change.
+            parms["Estado"] = "REM_CAPTURE"
+            self.set_message("Vale. ¿Qué quieres cambiar? Fecha, hora, texto o tono.", "¿Qué quieres cambiar?")
+            return
+
+        parms["Estado"] = "REM_CONFIRM"
+        self.set_message(self.summary(reminder, validation["moment"]), "¿Lo creo? Di sí o no.")
 
     def validateReminder(self, reminder):
-        # TODO participantes:
-        # 1. Validar que la fecha tenga formato correcto.
-        # 2. Validar que la hora tenga formato correcto.
-        # 3. Validar que el recordatorio quede en el futuro.
-        # 4. Ajustar y normalizar el tono si hace falta.
-        # 5. Permitir consulta o cancelacion por criterios mas naturales.
-        # 6. Ajustar mensajes pensando en la pantalla pequena del reloj.
-        raise NotImplementedError(
-            "Implementa validateReminder para validar los datos del recordatorio."
+        """Returns {"ok", "scheduled_at", "moment", "error", "voice"}."""
+        def fail(error, voice=None):
+            return {"ok": False, "scheduled_at": "", "moment": None, "error": error, "voice": voice or error}
+
+        if not reminder["Fecha"] and not reminder["Hora"]:
+            return fail("¿Para qué día y hora?", "¿Para qué día y a qué hora?")
+        if not reminder["Fecha"]:
+            return fail("¿Qué día? Ej: 20-08-2027.", "¿Qué día?")
+        if not reminder["Hora"]:
+            return fail("¿A qué hora? Ej: 10:00.", "¿A qué hora?")
+
+        day = parse_with(reminder["Fecha"], DATE_FORMATS)
+        if day is None:
+            return fail(f"Fecha no válida: {reminder['Fecha']}. Usa día-mes-año.", "La fecha no es válida.")
+        clock = parse_with(reminder["Hora"], TIME_FORMATS)
+        if clock is None:
+            return fail(f"Hora no válida: {reminder['Hora']}. Usa HH:MM.", "La hora no es válida.")
+
+        moment = day.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        if moment <= now_spain():
+            return fail(f"{format_when(moment)} ya ha pasado. Dime una fecha futura.", "Esa hora ya ha pasado.")
+
+        return {
+            "ok": True,
+            "scheduled_at": moment.strftime("%Y-%m-%d %H:%M"),
+            "moment": moment,
+            "error": "",
+            "voice": "",
+        }
+
+    def processResponse(self):
+        parms = self.chatGPTResponse["ModelParms"]
+        estado = parms["Estado"]
+
+        if estado in self.EXIT_STATES:
+            self.end_conversation()
+        elif estado in self.INFO_STATES:
+            self.handle_info_state()
+        elif estado == "REM_CANCEL":
+            self.handle_cancel_state()
+        elif estado == "REM_CREATE":
+            self.handle_create_state()
+
+    # ------------------------------------------------------------------ actions
+
+    def handle_create_state(self):
+        parms = self.chatGPTResponse["ModelParms"]
+        reminder = parms["Reminder"]
+        # Re-validate right before acting: time keeps moving between turns.
+        validation = self.validateReminder(reminder)
+        if parms.get("Validado") != "Si" or not validation["ok"]:
+            parms["Estado"] = "REM_CAPTURE"
+            parms["Validado"] = "No"
+            self.set_message(validation["error"] or "Revisemos el recordatorio.", validation["voice"] or None)
+            return
+
+        try:
+            created = self.createReminder(reminder, validation["scheduled_at"])
+        except Exception:
+            if self.logger:
+                self.logger.exception("[Recordatorios] create_reminder fallo")
+            parms["Estado"] = "REM_CONFIRM"
+            parms["Validado"] = "No"
+            self.set_message("No he podido crearlo. ¿Lo intento otra vez?", "No he podido crearlo.")
+            return
+
+        reminder["ReminderId"] = str(created.get("reminder_id") or "")
+        self.set_message(f"Creado para el {format_when(validation['moment'])}.", "Recordatorio creado.")
+        if self.should_end_conversation_after_create(created):
+            self.end_conversation()
+
+    def createReminder(self, reminder, scheduled_at):
+        result = self.brain_api["create_reminder"](
+            text=reminder["Texto"],
+            scheduled_at=scheduled_at,
+            tone=reminder["Tono"],
         )
+        created = (result or {}).get("reminder")
+        if not isinstance(created, dict) or not created.get("reminder_id"):
+            raise ValueError(f"Respuesta inesperada de create_reminder: {result}")
+        self.log("creado %s para %s", created.get("reminder_id"), scheduled_at)
+        return created
+
+    def fetch_active_reminders(self):
+        result = self.brain_api["list_reminders"](include_closed=False, limit=LIST_LIMIT)
+        reminders = (result or {}).get("reminders") or []
+        lista = []
+        for item in reminders[:LIST_LIMIT]:
+            when = parse_with(str(item.get("scheduled_at") or "").replace("T", " ")[:16], ("%Y-%m-%d %H:%M",))
+            lista.append({
+                "ReminderId": str(item.get("reminder_id") or ""),
+                "Texto": str(item.get("text") or ""),
+                "Cuando": format_when(when) if when else str(item.get("scheduled_at") or ""),
+            })
+        return lista
+
+    def render_list(self, lista):
+        lines = [f"{i}. {r['Cuando']} {r['Texto'] or 'Alarma'}" for i, r in enumerate(lista, 1)]
+        return "\n".join(lines)
 
     def handle_info_state(self):
-        model_parms = self.chatGPTResponse["ModelParms"]
-        model_parms["Validado"] = "No"
-        model_parms["Estado"] = "REM_CAPTURE"
+        parms = self.chatGPTResponse["ModelParms"]
+        parms["Validado"] = "No"
+        parms["Estado"] = "REM_WAITING_REQUEST"
+        try:
+            lista = self.fetch_active_reminders()
+        except Exception:
+            if self.logger:
+                self.logger.exception("[Recordatorios] list_reminders fallo")
+            self.set_message("No he podido consultar tus recordatorios.")
+            return
 
-        # TODO participantes:
-        # Implementar aqui la consulta opcional de recordatorios existentes.
-        # Podeis apoyaros en brain_api["list_reminders"](...).
+        parms["Lista"] = lista
+        if not lista:
+            self.set_message("No tienes recordatorios activos.")
+            return
         self.set_message(
-            "Consulta de recordatorios no implementada todavia."
-        )
-
-    def createReminder(self, reminder):
-        # TODO participantes:
-        # 1. Convertir Fecha + Hora al formato final esperado por brain:
-        #    YYYY-MM-DD HH:MM
-        # 2. Llamar a brain_api["create_reminder"](...)
-        raise NotImplementedError(
-            "Implementa createReminder() para crear el recordatorio real en brain."
+            self.render_list(lista) + "\nPuedes cancelar uno por su número.",
+            f"Tienes {len(lista)} recordatorios activos.",
         )
 
     def handle_cancel_state(self):
-        model_parms = self.chatGPTResponse["ModelParms"]
-        model_parms["Validado"] = "No"
-        model_parms["Estado"] = "REM_CAPTURE"
+        parms = self.chatGPTResponse["ModelParms"]
+        parms["Validado"] = "No"
+        parms["Estado"] = "REM_WAITING_REQUEST"
+        reminder_id = parms["Reminder"]["ReminderId"]
+        parms["Reminder"]["ReminderId"] = ""
 
-        # TODO participantes:
-        # Implementar aqui la cancelacion opcional de recordatorios.
-        # Podeis apoyaros en brain_api["cancel_reminder"](...).
-        self.set_message(
-            "Cancelacion de recordatorios no implementada todavia."
-        )
+        try:
+            lista = self.fetch_active_reminders()
+        except Exception:
+            if self.logger:
+                self.logger.exception("[Recordatorios] list_reminders fallo")
+            self.set_message("No he podido consultar tus recordatorios.")
+            return
+        parms["Lista"] = lista
+
+        target = next((r for r in lista if r["ReminderId"] and r["ReminderId"] == reminder_id), None)
+        if target is None:
+            # Never cancel an id we did not just see in the active list.
+            if not lista:
+                self.set_message("No tienes recordatorios activos.")
+            else:
+                self.set_message(self.render_list(lista) + "\n¿Cuál cancelo? Di el número.", "¿Cuál cancelo?")
+            return
+
+        try:
+            result = self.brain_api["cancel_reminder"](target["ReminderId"])
+        except Exception:
+            if self.logger:
+                self.logger.exception("[Recordatorios] cancel_reminder fallo")
+            self.set_message("No he podido cancelarlo. Inténtalo de nuevo.")
+            return
+
+        if not (result or {}).get("updated"):
+            self.set_message("No se ha podido cancelar ese recordatorio.")
+            return
+        parms["Lista"] = [r for r in lista if r is not target]
+        self.set_message(f"Cancelado: {target['Cuando']} {target['Texto'] or 'Alarma'}.", "Recordatorio cancelado.")
 
     def should_end_conversation_after_create(self, created_result):
         return True
