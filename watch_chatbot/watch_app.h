@@ -442,3 +442,7 @@ void handleHeldVolumeButtons();
 // Application lifecycle called by the Arduino entry point.
 void initializeWatchApplication();
 void runWatchApplicationLoop();
+
+// Over-the-air updates with rollback (watch_ota.cpp).
+void otaSetup();
+void otaLoop();
