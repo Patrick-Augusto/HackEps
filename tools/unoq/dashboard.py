@@ -20,6 +20,7 @@ PORT = int(os.environ.get("DASH_PORT", "8080"))
 UNITS = ("hackeps-app", "hackeps-ngrok", "hackeps-collector", "hackeps-dash")
 AGENT_COLOR = {"PedidoPienso": "#3987e5", "Recordatorios": "#d95926"}  # validated on the dark surface
 CONVERSATION_GAP_S = 600
+LHR_URL_FILE = os.environ.get("LHR_URL_FILE", os.path.expanduser("~/hackeps-data/lhr_url.txt"))
 
 dash = Flask(__name__)
 
@@ -113,6 +114,10 @@ def index():
                    SUM(llm_estado IS NOT NULL AND llm_estado != estado) AS overridden
                    FROM turns WHERE ts >= ?""", (day,)) or [{}])[0]
     last_run = (rows("SELECT * FROM collector_runs ORDER BY ts DESC LIMIT 1") or [None])[0]
+    try:
+        ctx["lhr_url"] = open(LHR_URL_FILE).read().strip()
+    except OSError:
+        ctx["lhr_url"] = None
     ctx.update(kpi=kpi, last_run=last_run, orders=orders())
     if tab == "resumen":
         ctx["bars"], ctx["peak"] = activity()
@@ -183,7 +188,8 @@ form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); bo
     <a href="?tab={{t}}" {% if tab == t %}aria-current="page"{% endif %}>{{label}}</a>{% endfor %}</nav>
   <div class="health">Brain snapshot:
     {% if last_run %}<span class="{{ 'ok' if last_run.ok else 'bad' }}">{{ 'ok' if last_run.ok else 'falló' }}</span> {{ hhmm(last_run.ts) }}
-    {% else %}<span class="muted">todavía no</span>{% endif %}</div>
+    {% else %}<span class="muted">todavía no</span>{% endif %}
+    {% if lhr_url %} · Granjero: <a href="{{ lhr_url }}" style="color:inherit">{{ lhr_url }}</a>{% endif %}</div>
 </header>
 <main>
 <div class="tiles" aria-label="Últimas 24 horas">

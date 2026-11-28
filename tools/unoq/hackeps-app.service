@@ -1,5 +1,5 @@
 # Arduino UNO Q demo server (systemd user unit, needs: sudo loginctl enable-linger arduino).
-# Install: cp tools/unoq/*.service ~/.config/systemd/user/ && systemctl --user enable --now hackeps-ngrok hackeps-app hackeps-collector hackeps-dash
+# Install: cp tools/unoq/*.service ~/.config/systemd/user/ && systemctl --user enable --now hackeps-ngrok hackeps-app hackeps-collector hackeps-dash hackeps-lhr
 # Monitor: http://<board-ip>:8080 (dashboard.py) or journalctl --user -fu hackeps-app
 # Board TZ must be Europe/Madrid with NTP on (reminders use datetime.now()).
 [Unit]
