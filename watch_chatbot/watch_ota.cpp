@@ -1,10 +1,8 @@
-// Over-the-air firmware updates (ArduinoOTA over Wi-Fi) with automatic rollback.
+// Over-the-air firmware updates (ArduinoOTA over Wi-Fi).
 //
 // Flow: the laptop joins the same hotspot and pushes a new build with
 // `arduino-cli upload -p <watch-ip> ...`. The new image is written to the
 // inactive OTA slot while this one keeps running, and boots on the next restart.
-// The bootloader keeps the new image in PENDING_VERIFY until otaLoop() marks it
-// valid; a crash or a reboot before that rolls back to the previous image.
 //
 // The OTA password lives in ota_secret.h (gitignored, the repo is public):
 //   #define OTA_PASSWORD "..."
@@ -19,45 +17,17 @@
 #include <ArduinoOTA.h>
 #include <esp_ota_ops.h>
 
-static const uint32_t OTA_VALIDATE_AFTER_MS = 20000;   // stable uptime with Wi-Fi
-static const uint32_t OTA_WIFI_DEADLINE_MS = 180000;   // no Wi-Fi by then = broken build
-
 static bool otaStarted = false;
-static bool otaPendingVerify = false;
 static int otaLastShownPercent = -1;
 
-// Tells the Arduino core not to auto-confirm a freshly flashed image;
-// otaLoop() confirms it only once the watch has proven it can reach Wi-Fi.
-extern "C" bool verifyRollbackLater() {
-  return true;
-}
-
-static void otaValidateRunningImage() {
-  if (!otaPendingVerify) {
-    return;
-  }
-  const uint32_t uptime = millis();
-  if (WiFi.status() == WL_CONNECTED && uptime > OTA_VALIDATE_AFTER_MS) {
-    esp_ota_mark_app_valid_cancel_rollback();
-    otaPendingVerify = false;
-    USBSerial.println("OTA: firmware validado");
-  } else if (uptime > OTA_WIFI_DEADLINE_MS) {
-    // A build that cannot reach Wi-Fi could never receive a fix over the air.
-    USBSerial.println("OTA: sin WiFi tras actualizar, rollback");
-    esp_ota_mark_app_invalid_rollback_and_reboot();
-  }
-}
-
+// ponytail: no custom rollback. A "pending until Wi-Fi" image bricked the watch
+// (2026-11-28): it rebooted before confirming, the bootloader aborted slot 0 and
+// slot 1 was empty (USB flashes never fill it). The Arduino core now confirms the
+// running image at boot (default verifyRollbackLater() = false), and ArduinoOTA
+// checks the image MD5 before switching slots. Upgrade path: re-add rollback only
+// once both OTA slots are known to hold a valid image.
 void otaSetup() {
-  esp_ota_img_states_t state;
   const esp_partition_t *running = esp_ota_get_running_partition();
-  otaPendingVerify = running != nullptr &&
-                     esp_ota_get_state_partition(running, &state) == ESP_OK &&
-                     state == ESP_OTA_IMG_PENDING_VERIFY;
-  if (!otaPendingVerify) {
-    // Normal boot (USB flash or already validated): nothing left to verify.
-    esp_ota_mark_app_valid_cancel_rollback();
-  }
   USBSerial.print("OTA: particion ");
   USBSerial.println(running ? running->label : "?");
 }
@@ -94,7 +64,6 @@ static void otaBegin() {
 }
 
 void otaLoop() {
-  otaValidateRunningImage();
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
