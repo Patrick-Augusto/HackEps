@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import app  # noqa: E402  (app.py stays untouched; we only wrap it)
 import insights  # noqa: E402
 from tools.unoq import leds  # noqa: E402
+from tools.unoq.granjero import granjero  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 
@@ -80,6 +81,7 @@ def pp_brain_api_with_local_data():
 
 
 app.build_pedido_pienso_brain_api = pp_brain_api_with_local_data
+app.app.register_blueprint(granjero)  # /granja: the farmer's page on the same public ngrok URL
 
 
 @app.app.before_request
