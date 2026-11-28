@@ -1001,8 +1001,9 @@ void drawStatusBar() {
   String status = singleLineStatus(statusText);
   uint16_t barColor = statusColor;
   if (status.length() == 0) {
-    status = currentSpainTimeText();
-    barColor = RGB565_CYAN;
+    const bool wifiOk = WiFi.status() == WL_CONNECTED;
+    status = currentSpainTimeText() + (wifiOk ? "  Conectado" : "  Sin WiFi");
+    barColor = wifiOk ? RGB565_GREEN : RGB565_RED;
   }
   const int barWidth = gfx->width() - 24;
   const int barHeight = 30;
@@ -1086,6 +1087,15 @@ void drawReminderOverlay() {
 
 void updateIdleClockDisplay() {
   if (screenLocked || appState != STATE_IDLE || statusText.length() > 0) {
+    return;
+  }
+
+  // Redraw when Wi-Fi drops or comes back so the "Conectado" label stays true.
+  static int lastRenderedWifiOk = -1;
+  const int wifiOk = WiFi.status() == WL_CONNECTED ? 1 : 0;
+  if (wifiOk != lastRenderedWifiOk) {
+    lastRenderedWifiOk = wifiOk;
+    renderChatScreen();
     return;
   }
 

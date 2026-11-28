@@ -2,8 +2,10 @@
 
 void setup() {
   initializeWatchApplication();
+  otaSetup();
 }
 
 void loop() {
   runWatchApplicationLoop();
+  otaLoop();
 }
