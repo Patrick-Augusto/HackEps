@@ -87,10 +87,13 @@ def _choice(campo, pregunta, opciones, voice):
     return _problem("CHOICE", campo, "{}\n{}".format(pregunta, "\n".join(opciones)), voice)
 
 
-def validate_pedido(pedidos, brain_api, ahora=None):
+def validate_pedido(pedidos, brain_api, ahora=None, prev_pedidos=None):
+    """prev_pedidos: el pedido del turno anterior (ModelParms.Pedido del prevState), para saber
+    si el lote viene arrastrado de otra granja. Opcional: sin el, se valida como antes."""
     pedidos = [p for p in (pedidos or []) if isinstance(p, dict)]
     pedido = copy.deepcopy(pedidos[0]) if pedidos else default_pedido()
-    state = {"info": None}
+    previos = [p for p in (prev_pedidos or []) if isinstance(p, dict)]
+    state = {"info": None, "prev": previos[0] if previos else {}}
     try:
         problem = _validate(pedidos, pedido, brain_api, ahora or datetime.now(), state)
     except BrainError as exc:
@@ -155,6 +158,15 @@ def _validate(pedidos, pedido, api, ahora, state):
                         "La granja {} no tiene lote activo. No se puede pedir. Dime otra granja.".format(granja),
                         "Esa granja no tiene lote activo. Dime otra granja.")
     lote_txt = str(pedido.get("LoteGranja") or "").strip()
+    # Lote arrastrado de la granja anterior (el LLM lo conserva al cambiar de granja): no vale
+    # para esta. Sin esto, si la nueva granja tiene varios lotes, se elegiria uno sin preguntar (R4).
+    prev = state["prev"]
+    prev_granja = str(prev.get("Granja") or "").strip()
+    if lote_txt and prev_granja and lote_txt == str(prev.get("LoteGranja") or "").strip():
+        r_prev = resolve(prev_granja, candidatos)
+        if r_prev["status"] == "ok" and r_prev["value"] != granja:
+            lote_txt = ""
+            pedido["LoteGranja"] = ""
     if len(activos) == 1 and not lote_txt:
         pedido["LoteGranja"] = activos[0]
     else:

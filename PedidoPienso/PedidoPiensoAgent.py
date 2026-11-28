@@ -313,7 +313,8 @@ class PedidoPiensoAgent:
             self.end_conversation()
 
     def validatePedido(self, pedido):
-        return validate_pedido(pedido, self.brain_api)
+        # prev: el lote arrastrado de otra granja no se reutiliza (R4, pp_rules)
+        return validate_pedido(pedido, self.brain_api, prev_pedidos=self._prev_parms().get("Pedido"))
 
     def handle_info_state(self, estado):
         parms = self.chatGPTResponse["ModelParms"]
