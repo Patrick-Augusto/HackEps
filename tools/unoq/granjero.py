@@ -66,7 +66,10 @@ def bi(hoy=None):
         silos += [{"granja": g["granja"], "silo": s["silo"], "capacidad": s["capacidad"],
                    "piensos": piensos.get(s["silo"], [])} for s in g["silos"]]
         clima[g["localidad"]] = g["clima"]
-        pedidos += [dict(p, fecha=datetime.fromtimestamp(p["ts"]).strftime("%Y-%m-%d %H:%M")) for p in g["pedidos"]]
+        # Lista cerrada de campos: el resto de la fila (p. ej. "reply", texto del agente) no sale a la URL pública.
+        pedidos += [{"ts": p["ts"], "fecha": datetime.fromtimestamp(p["ts"]).strftime("%Y-%m-%d %H:%M"),
+                     "granja": p["granja"], "ids": p["ids"], "kilos": p["kilos"], "piensos": p["piensos"]}
+                    for p in g["pedidos"]]
     ts = insights.snapshot_ts(DB)
     return {"actualizado": datetime.fromtimestamp(ts).strftime("%d/%m %H:%M") if ts else None,
             "hoy": hoy.isoformat(), "calor_c": insights.CALOR_C, "min_pedido": KILOS_MIN_PEDIDO,

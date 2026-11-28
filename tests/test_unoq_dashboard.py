@@ -61,7 +61,14 @@ class GranjeroBITest(unittest.TestCase):
         self.assertEqual((g["cabe"], g["puede_pedir"]), (4100, False))  # max 13200 - real 9100 = 4100 < 5000
         self.assertEqual([(e["etapa"], e["min"], e["max"]) for e in bi["programa"]], [(1, 4500, 5500), (2, 10800, 13200)])
         self.assertEqual(bi["silos"], [{"granja": "0001", "silo": "1", "capacidad": 10000, "piensos": []}])
-        self.assertNotIn("user_text", client.get("/granja/api/bi").get_data(as_text=True))
+        add_turn(2000, "PedidoPienso", "PP_CREATE", "Pedido 77 creado: 5000 kg para la granja 0001.", delete=1,
+                 state={"ModelParms": {"Creados": [{"pedido_id": 77, "kilos_totales": 5000}],
+                                       "Pedido": [{"Granja": "0001", "Lineas": [{"Pienso": "CC-21"}]}]}})
+        body = client.get("/granja/api/bi").get_json()
+        self.assertEqual(set(body["pedidos"][0]), {"ts", "fecha", "granja", "ids", "kilos", "piensos"})
+        raw = client.get("/granja/api/bi").get_data(as_text=True)
+        self.assertNotIn("creado: 5000 kg", raw)  # the agent's reply text never reaches the public URL
+        self.assertNotIn("user_text", raw)
 
 
 if __name__ == "__main__":
