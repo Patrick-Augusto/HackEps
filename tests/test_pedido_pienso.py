@@ -4,7 +4,7 @@ from datetime import datetime
 
 from PedidoPienso.PedidoPiensoAgent import PedidoPiensoAgent
 from PedidoPienso.pp_matching import resolve
-from PedidoPienso.pp_rules import fecha_entrega, parse_kilos, validate_pedido
+from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, fecha_entrega, parse_kilos, validate_pedido
 from tests.fakes import FakeHTTPError, fake_pp_api, load_snapshot
 
 AHORA = datetime(2026, 11, 30, 10, 0)  # lunes, antes del corte
@@ -101,7 +101,7 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(code(check(pedido("0001", ("CC-31", [("-500", 1)])))), "KILOS_INVALID")
         self.assertEqual(code(check(pedido("0001", ("CC-31", [(4999, 1)])))), "TOTAL_UNDER_MIN")
         self.assertEqual(code(check(pedido("0001", ("CC-31", [(5000, 1)])))), "OK")
-        self.assertEqual(code(check(pedido("0006", ("CM-40", [(15000, 5), (12001, 6)])))), "TOTAL_OVER_MAX")
+        self.assertEqual(code(check(pedido("0006", ("CM-40", [(15000, 5), (12001, 6)])))), "OK")  # se divide
         self.assertEqual(code(check(pedido("0006", ("CM-40", [(15000, 5), (12000, 6)])))), "OK")
         self.assertEqual(code(check(pedido("0001", ("CC-31", [("", 1)])))), "MISSING")
         self.assertEqual(code(check(pedido("0001", ("CC-31", [(6000, "")])))), "MISSING")
@@ -272,6 +272,92 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")
             self.assertEqual(api["created"], [])
         self.assertIn("Silos de 0001", turn("silos", llm("PP_INFO_SILOS", []), prev=capture["agent_state"])[0]["reply"])
+
+
+
+def kilos(p):
+    return sum(float(lp["Kilos"]) for l in p["Lineas"] for lp in l["LineasPienso"])
+
+
+GRANDE = pedido("0001", ("CC-31", [(12000, 1), (9000, 2), (9000, 3)]))  # 30000 kg, etapa 3 admite 30800
+
+
+class SplitTest(unittest.TestCase):
+    def assert_split(self, pedidos, n, total):
+        res = check(pedidos)
+        self.assertEqual(code(res), "OK")
+        self.assertEqual(len(res["pedidos"]), n)
+        self.assertEqual(sum(kilos(p) for p in res["pedidos"]), total)
+        for p in res["pedidos"]:
+            self.assertTrue(KILOS_MIN_PEDIDO <= kilos(p) <= KILOS_MAX_PEDIDO, kilos(p))
+            self.assertEqual(code(check([p])), "OK")  # cada trozo es valido por si solo
+        return res
+
+    def test_split(self):
+        self.assertEqual(len(check(VALIDO)["pedidos"]), 1)
+        res = self.assert_split(GRANDE, 2, 30000)
+        self.assertEqual([kilos(p) for p in res["pedidos"]], [15000, 15000])
+        self.assert_split(pedido("0006", ("CM-40", [(15000, 5), (12001, 6)])), 2, 27001)
+        # dividir no salta la capacidad: se comprueba sobre el total antes de partir
+        res = check(pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)])))
+        self.assertEqual(code(res), "SILO_OVER_CAPACITY")
+
+    def test_split_many(self):
+        data = load_snapshot()
+        for s in data["silos"]["0001"]:
+            s["Capacidad"] = 40000
+        res = validate_pedido(pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)])),
+                              fake_pp_api(data), ahora=AHORA)
+        self.assertEqual(code(res), "OK")
+        self.assertEqual([kilos(p) for p in res["pedidos"]], [20000, 20000, 20000])
+        self.assertEqual({p["Granja"] for p in res["pedidos"]}, {"0001"})
+
+    def test_split_parts_rejoin(self):
+        partes = check(GRANDE)["pedidos"]  # silo 2 queda repartido entre los dos trozos
+        self.assertEqual(check(partes)["pedido"]["Lineas"], check(GRANDE)["pedido"]["Lineas"])
+
+
+class SplitFlowTest(unittest.TestCase):
+    def test_creates_all_parts_once(self):
+        confirm, _ = turn("x", llm("PP_CAPTURE", GRANDE))
+        self.assertIn("En 2 pedidos: 15000 + 15000 kg", confirm["reply"])
+        self.assertEqual(len(confirm["agent_state"]["ModelParms"]["Pedido"]), 2)
+        out, api = turn("sí", llm("PP_CREATE", GRANDE), prev=confirm["agent_state"])
+        self.assertEqual([c["kilos_totales"] for c in api["created"]], [15000, 15000])
+        self.assertIn("Pedidos 1000, 1001 creados: 30000 kg", out["reply"])
+        self.assertTrue(out["delete_conversation"])
+
+    def test_partial_failure_retry_does_not_duplicate(self):
+        data = load_snapshot()
+        for s in data["silos"]["0001"]:
+            s["Capacidad"] = 40000
+        tres = pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)]))
+        confirm, _ = turn("x", llm("PP_CAPTURE", tres), api=fake_pp_api(data))
+
+        api = fake_pp_api(data)
+        real_create, llamadas = api["create_pedido"], []
+
+        def create_falla_2(*a, **kw):
+            llamadas.append(1)
+            if len(llamadas) == 2:
+                raise RuntimeError("500")
+            return real_create(*a, **kw)
+        api["create_pedido"] = create_falla_2
+        out, _ = turn("sí", llm("PP_CREATE", tres), prev=confirm["agent_state"], api=api)
+        self.assertIn("Creados: 1000. Faltan 2 pedidos", out["reply"])
+        self.assertFalse(out["delete_conversation"])
+        self.assertEqual(len(api["created"]), 1)
+
+        out, api2 = turn("sí", llm("PP_CREATE", tres), prev=out["agent_state"], api=fake_pp_api(data))
+        self.assertEqual(len(api2["created"]), 2)  # solo los 2 que faltaban
+        self.assertTrue(out["delete_conversation"])
+        self.assertEqual(len(out["agent_state"]["ModelParms"]["Creados"]), 3)
+
+    def test_info_lists_max_five(self):
+        out, _ = turn("granjas", llm("PP_INFO_FARMS", []))
+        filas = out["reply"].split("\n")[1:]
+        self.assertLessEqual(len([f for f in filas if not f.startswith("(+")]), 5)
+        self.assertIn("más)", out["reply"])
 
 
 if __name__ == "__main__":
