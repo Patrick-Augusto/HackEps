@@ -132,7 +132,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 
 | Commit | ID do teste | pedido_id / reminder_id | Observação |
 |---|---|---|---|
-| | | | |
+| 2d7d1c7 | S07 e2e (≈REM-03 com texto) | reminder 40 | Criado via `/agent` com LLM real p/ 28/11 15:17; serial do relógio: "Reminder recibido: 40", tono1 em loop, `shown -> 200`. Fuso ok; `/sounds/` intacto após partição OTA. |
 
 ## 7. Template de bug
 
