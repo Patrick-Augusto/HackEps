@@ -1,0 +1,19 @@
+# Arduino UNO Q demo server (systemd user unit, needs: sudo loginctl enable-linger arduino).
+# Install: cp tools/unoq/*.service ~/.config/systemd/user/ && systemctl --user enable --now hackeps-ngrok hackeps-app
+# Monitor: journalctl --user -fu hackeps-app -fu hackeps-ngrok
+# Board TZ must be Europe/Madrid with NTP on (reminders use datetime.now()).
+[Unit]
+Description=HackEPS agent server (app.py)
+After=hackeps-ngrok.service
+Wants=hackeps-ngrok.service
+
+[Service]
+WorkingDirectory=%h/hackeps
+ExecStartPre=%h/hackeps/tools/unoq/sync_url.sh
+ExecStart=%h/hackeps/.venv/bin/python app.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
