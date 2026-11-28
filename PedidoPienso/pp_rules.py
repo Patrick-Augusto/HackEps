@@ -1,0 +1,381 @@
+"""Reglas de negocio de PedidoPienso. No crea pedidos ni toca el estado del agente.
+
+validate_pedido(pedidos, brain_api) -> {
+    "ok": bool,
+    "pedido": dict,          # pedido normalizado (codigos oficiales, kilos numericos en str)
+    "problem": None | {"code", "campo", "text", "voice"},   # el primer problema, uno cada vez
+    "info": None | {"etapa", "pienso_principal", "descripcion", "pendiente"},
+}
+"""
+import copy
+from datetime import datetime, timedelta
+
+from PedidoPienso.pp_matching import norm, resolve
+
+KILOS_MIN_PEDIDO = 5000
+KILOS_MAX_PEDIDO = 27000
+HORA_CORTE = 13
+
+
+class BrainError(Exception):
+    pass
+
+
+def _call(api, name, *args, **kwargs):
+    try:
+        return api[name](*args, **kwargs)
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise BrainError(status) from exc
+
+
+def default_pedido():
+    return {"Granja": "", "FechaPedido": "", "LoteGranja": "", "Lineas": [], "Observaciones": ""}
+
+
+def fmt_kg(valor):
+    return str(int(valor)) if float(valor).is_integer() else str(valor)
+
+
+def parse_kilos(valor):
+    """'6.000', '6000 kg', 6000 -> 6000.0. Vacio -> None. Basura -> -1 (invalido)."""
+    if valor is None or str(valor).strip() == "":
+        return None
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        return float(valor)
+    crudo = str(valor).strip()
+    # norm() convierte "seis mil" -> "6000" y "6.000" -> "6000", pero borra el signo: negativos aparte
+    tokens = [t for t in norm(crudo).split() if t not in ("kg", "kilo", "kilos")]
+    if not crudo.startswith("-") and len(tokens) == 1 and tokens[0].isdigit():
+        return float(tokens[0])
+    try:
+        return float(crudo.lower().replace("kg", "").replace(",", ".").strip())
+    except ValueError:
+        return -1.0
+
+
+def fecha_entrega(ahora, fecha_usuario=None):
+    """Fecha de entrega YYYYMMDD con corte a las 13:00 (regla opcional 6)."""
+    tarde = ahora.hour >= HORA_CORTE
+    hoy = ahora.date()
+    if fecha_usuario:
+        try:
+            pedida = datetime.strptime(str(fecha_usuario).strip(), "%Y%m%d").date()
+        except ValueError:
+            pedida = None
+        if pedida and pedida > hoy:
+            if pedida.weekday() < 5:
+                return pedida.strftime("%Y%m%d")
+            lunes = pedida + timedelta(days=7 - pedida.weekday())
+            return (lunes + timedelta(days=1 if tarde else 0)).strftime("%Y%m%d")
+    if hoy.weekday() == 4:  # viernes: lunes antes del corte, martes despues
+        return (hoy + timedelta(days=4 if tarde else 3)).strftime("%Y%m%d")
+    entrega = hoy + timedelta(days=2 if tarde else 1)
+    while entrega.weekday() >= 5:
+        entrega += timedelta(days=1)
+    return entrega.strftime("%Y%m%d")
+
+
+def _problem(code, campo, text, voice=None):
+    return {"code": code, "campo": campo, "text": text, "voice": voice or text}
+
+
+def _choice(campo, pregunta, opciones, voice):
+    return _problem("CHOICE", campo, "{} {}".format(pregunta, "; ".join(opciones)), voice)
+
+
+def validate_pedido(pedidos, brain_api, ahora=None):
+    pedidos = [p for p in (pedidos or []) if isinstance(p, dict)]
+    pedido = copy.deepcopy(pedidos[0]) if pedidos else default_pedido()
+    state = {"info": None}
+    try:
+        problem = _validate(pedidos, pedido, brain_api, ahora or datetime.now(), state)
+    except BrainError as exc:
+        problem = _problem(
+            "BRAIN_ERROR", "",
+            "No puedo consultar los datos ahora ({}). Inténtalo de nuevo.".format(exc.args[0] or "error"),
+            "No puedo consultar los datos ahora. Inténtalo de nuevo.",
+        )
+    return {"ok": problem is None, "pedido": pedido, "problem": problem, "info": state["info"]}
+
+
+def _validate(pedidos, pedido, api, ahora, state):
+    # --- R7 + R1: granja oficial y una sola granja por pedido
+    if not str(pedido.get("Granja") or "").strip():
+        return _problem("MISSING", "Granja", "¿Para qué granja es el pedido? Dime el código o el nombre.",
+                        "¿Para qué granja es el pedido?")
+    farms = _call(api, "get_farms", vigente_only=False).get("farms", [])
+    candidatos = [(f["Granja"], f.get("Nombre", "")) for f in farms]
+
+    codigos = []
+    for p in pedidos:
+        texto = str(p.get("Granja") or "").strip()
+        if not texto:
+            continue
+        r = resolve(texto, candidatos)
+        if r["status"] == "none":
+            return _problem("FARM_NOT_FOUND", "Granja",
+                            "No encuentro la granja '{}'. Dime el código o el nombre.".format(texto),
+                            "No encuentro esa granja. Dime el código o el nombre.")
+        if r["status"] == "choice":
+            return _choice("Granja", "¿Qué granja?", r["opciones"], "Hay varias granjas parecidas. ¿Cuál quieres?")
+        codigos.append(r["value"])
+    if len(set(codigos)) > 1:
+        return _problem("MULTI_FARM", "Granja",
+                        "Un pedido solo puede ser de una granja ({}). ¿Cuál quieres?".format(", ".join(sorted(set(codigos)))),
+                        "Un pedido solo puede ser de una granja. ¿Cuál quieres?")
+    granja = codigos[0]
+    pedido["Granja"] = granja
+    for otro in pedidos[1:]:  # mismo granja repetida en varios elementos -> un solo pedido
+        pedido["Lineas"] = list(pedido.get("Lineas") or []) + list(otro.get("Lineas") or [])
+
+    # --- R3: existe y vigente
+    try:
+        farm = _call(api, "get_farm", granja).get("farm") or {}
+    except BrainError as exc:
+        if exc.args[0] == 404:
+            return _problem("FARM_NOT_FOUND", "Granja", "La granja {} no existe. Dime otra.".format(granja),
+                            "Esa granja no existe. Dime otra.")
+        raise
+    nombre = farm.get("Nombre") or ""
+    if farm.get("Vigente") is not True:
+        return _problem("FARM_NOT_VIGENTE", "Granja",
+                        "La granja {} {} no está vigente. No se puede pedir. Dime otra granja.".format(granja, nombre),
+                        "Esa granja no está vigente. Dime otra granja.")
+
+    # --- R4: lote activo
+    lots = _call(api, "get_farm_lots", granja).get("lots", [])
+    activos = [str(l["Lote"]) for l in lots if l.get("Estado") is True]
+    if not activos:
+        return _problem("NO_ACTIVE_LOT", "LoteGranja",
+                        "La granja {} no tiene lote activo. No se puede pedir. Dime otra granja.".format(granja),
+                        "Esa granja no tiene lote activo. Dime otra granja.")
+    lote_txt = str(pedido.get("LoteGranja") or "").strip()
+    if len(activos) == 1 and not lote_txt:
+        pedido["LoteGranja"] = activos[0]
+    else:
+        r = resolve(lote_txt, [(l, "") for l in activos]) if lote_txt else {"status": "none"}
+        if r["status"] == "ok":
+            pedido["LoteGranja"] = r["value"]
+        elif lote_txt and len(activos) == 1:
+            return _problem("LOT_INVALID", "LoteGranja",
+                            "El lote {} no está activo. El lote activo es el {}. ¿Uso ese?".format(lote_txt, activos[0]),
+                            "Ese lote no está activo. ¿Uso el lote activo?")
+        else:
+            return _choice("LoteGranja", "La granja tiene varios lotes activos. ¿Cuál uso? Lotes:",
+                           activos, "Hay varios lotes activos. ¿Cuál uso?")
+
+    # --- Datos de la granja (una vez por validacion)
+    silos = {str(s["Silo"]): float(s["Capacidad"]) for s in _call(api, "get_farm_silos", granja).get("silos", [])}
+    program = _call(api, "get_farm_program", granja).get("program") or {}
+    tipo = str(program.get("program_type") or farm.get("TipoGranja") or "").upper()
+    rows = program.get("rows") or []
+    catalogo = {}
+    for p in _call(api, "get_piensos").get("piensos", []):
+        catalogo.setdefault(p["Pienso"], []).append(p)
+
+    etapas = {}
+    if tipo == "ENGORDE":
+        for row in rows:
+            e = int(float(row["Etapa"]))
+            prevista, real = float(row["Prevista"]), float(row["Real"])
+            etapas[e] = {
+                "pienso": row["Pienso"], "descripcion": row.get("Descripcion", ""), "real": real,
+                "prevista": prevista,
+                "min": prevista * (1 - float(row["DesvioInf"]) / 100),
+                "max": prevista * (1 + float(row["Desvio"]) / 100),
+            }
+        if not etapas:
+            raise BrainError("programa vacio")
+        con_consumo = [e for e in etapas if etapas[e]["real"] > 0]
+        actual = max(con_consumo) if con_consumo else min(etapas)
+        ultima = max(etapas)
+        principal = etapas[actual]
+        state["info"] = {
+            "etapa": actual, "pienso_principal": principal["pienso"], "descripcion": principal["descripcion"],
+            "pendiente": max(0.0, principal["prevista"] - principal["real"]),
+        }
+
+    # --- Lineas: pienso oficial y compatible con el circuito/etapa
+    lineas = [l for l in (pedido.get("Lineas") or []) if isinstance(l, dict)]
+    pedido["Lineas"] = lineas
+    if not lineas:
+        return _problem("MISSING", "Pienso", _pregunta_pienso(state["info"]), "¿Qué pienso quieres?")
+
+    candidatos_pienso = [(c, entries[0].get("Descripcion", "")) for c, entries in catalogo.items()]
+    etapa_linea = []  # (etapa, es_secundario) por linea, solo ENGORDE
+    for linea in lineas:
+        texto = str(linea.get("Pienso") or "").strip()
+        if not texto:
+            return _problem("MISSING", "Pienso", _pregunta_pienso(state["info"]), "¿Qué pienso quieres?")
+        r = resolve(texto, candidatos_pienso)
+        if r["status"] == "none":
+            return _problem("PIENSO_NOT_FOUND", "Pienso", "No encuentro el pienso '{}'. ¿Cuál es?".format(texto),
+                            "No encuentro ese pienso. ¿Cuál es?")
+        if r["status"] == "choice":
+            return _choice("Pienso", "¿Qué pienso?", r["opciones"], "Hay varios piensos parecidos. ¿Cuál quieres?")
+        code = r["value"]
+        linea["Pienso"] = code
+        entries = catalogo[code]
+        es_madres = all(e.get("Etapa") is None for e in entries)
+
+        if tipo == "MADRES":
+            if not es_madres:
+                return _problem("PIENSO_WRONG_CIRCUIT", "Pienso",
+                                "El pienso {} es de engorde y la granja {} es de madres. Pide otro.".format(code, granja),
+                                "Ese pienso no está disponible para esta granja.")
+            continue
+        if es_madres:
+            return _problem("PIENSO_WRONG_CIRCUIT", "Pienso",
+                            "El pienso {} es de madres y la granja {} es de engorde. Pide otro.".format(code, granja),
+                            "Ese pienso no está disponible para esta granja.")
+        stages = sorted({int(e["Etapa"]) for e in entries if e.get("Etapa") is not None})
+        medicado = any(e.get("Medicado") is True for e in entries)
+        main_stage = next((e for e, d in etapas.items() if d["pienso"] == code), None)
+        etapa = main_stage if main_stage is not None else (actual if actual in stages else None)
+        if medicado and (etapa == ultima or (etapa is None and actual == ultima)):
+            return _problem("MEDICATED_LAST_STAGE", "Pienso",
+                            "La granja está en la última etapa: no se permite pienso medicado ({}). Pide otro.".format(code),
+                            "En la última etapa no se permite pienso medicado.")
+        if main_stage is None:
+            if etapa is None:
+                return _problem("SECONDARY_NOT_ALLOWED", "Pienso",
+                                "El pienso {} no es de la etapa actual ({}). Pide {}.".format(code, actual, principal["pienso"]),
+                                "Este pienso no está disponible en la granja-etapa actual.")
+        elif etapa < actual:
+            return _problem("PIENSO_WRONG_STAGE", "Pienso",
+                            "Este pienso no está disponible en la granja-etapa actual ({}). Pide {}.".format(actual, principal["pienso"]),
+                            "Este pienso no está disponible en la granja-etapa actual.")
+        etapa_linea.append((etapa, main_stage is None))
+
+    # --- R8 por linea + R7 silo oficial
+    plano = []  # (indice_linea, pienso, kilos, silo)
+    for i, linea in enumerate(lineas):
+        partes = [lp for lp in (linea.get("LineasPienso") or []) if isinstance(lp, dict)]
+        linea["LineasPienso"] = partes
+        if not partes:
+            return _problem("MISSING", "Kilos", "¿Cuántos kilos de {} y en qué silo?".format(linea["Pienso"]),
+                            "¿Cuántos kilos y en qué silo?")
+        for lp in partes:
+            kilos = parse_kilos(lp.get("Kilos"))
+            if kilos is None:
+                return _problem("MISSING", "Kilos", "¿Cuántos kilos de {}?".format(linea["Pienso"]), "¿Cuántos kilos?")
+            if kilos <= 0:
+                return _problem("KILOS_INVALID", "Kilos", "Los kilos deben ser un número mayor que cero. ¿Cuántos?",
+                                "Los kilos deben ser mayores que cero.")
+            lp["Kilos"] = fmt_kg(kilos)
+            silo_txt = str(lp.get("Silo") or "").strip()
+            if not silo_txt:
+                return _problem("MISSING", "Silo",
+                                "¿En qué silo van los {} kg de {}? Silos: {}.".format(lp["Kilos"], linea["Pienso"], ", ".join(silos)),
+                                "¿En qué silo?")
+            r = resolve(silo_txt, [(s, "") for s in silos])
+            if r["status"] != "ok":
+                return _problem("SILO_NOT_FOUND", "Silo",
+                                "El silo {} no es de la granja {}. Silos: {}.".format(silo_txt, granja, ", ".join(silos)),
+                                "Ese silo no es de esta granja.")
+            lp["Silo"] = r["value"]
+            plano.append((i, linea["Pienso"], kilos, r["value"]))
+
+    # --- R5: capacidad sumando todas las lineas de cada silo
+    por_silo = {}
+    for _, _, kilos, silo in plano:
+        por_silo[silo] = por_silo.get(silo, 0.0) + kilos
+    for silo, total_silo in por_silo.items():
+        if total_silo > silos[silo]:
+            return _problem("SILO_OVER_CAPACITY", "Kilos",
+                            "El silo {} admite {} kg y pides {}. Corrige kilos o silo.".format(silo, fmt_kg(silos[silo]), fmt_kg(total_silo)),
+                            "Ese silo no admite tantos kilos. Corrige kilos o silo.")
+
+    # --- R6: programa
+    if tipo == "MADRES":
+        permitidos = {}
+        for row in rows:
+            permitidos.setdefault(str(row["Silo"]), set()).add(row["Pienso"])
+        for _, pienso, _, silo in plano:
+            if pienso not in permitidos.get(silo, set()):
+                validos = ", ".join(sorted(permitidos.get(silo, set()))) or "ninguno"
+                return _problem("PIENSO_WRONG_SILO", "Silo",
+                                "El silo {} solo admite: {}. Cambia el pienso o el silo.".format(silo, validos),
+                                "Ese pienso no va en ese silo.")
+    elif tipo == "ENGORDE":
+        kilos_etapa = {e: 0.0 for e in etapas}
+        secundarios = {e: 0.0 for e in etapas}
+        for (i, _, kilos, _) in plano:
+            etapa, secundario = etapa_linea[i]
+            kilos_etapa[etapa] += kilos
+            if secundario:
+                secundarios[etapa] += kilos
+        proyectado = {e: etapas[e]["real"] + kilos_etapa[e] for e in etapas}
+        for etapa in sorted({e for e, _ in etapa_linea}):
+            for k in range(actual, etapa):
+                if proyectado[k] < etapas[k]["min"]:
+                    faltan = etapas[k]["min"] - proyectado[k]
+                    return _problem("STAGE_MIN_NOT_REACHED", "Pienso",
+                                    "Faltan {} kg de etapa {} ({}) para pasar a la etapa {}.".format(
+                                        fmt_kg(round(faltan)), k, etapas[k]["pienso"], etapa),
+                                    "Aún no se puede pasar a la siguiente etapa.")
+        for etapa in sorted(etapas):
+            if kilos_etapa[etapa] and proyectado[etapa] > etapas[etapa]["max"]:
+                quedan = max(0.0, etapas[etapa]["max"] - etapas[etapa]["real"])
+                siguiente = etapas.get(etapa + 1, {}).get("pienso")
+                extra = " o pide {} de la etapa {}".format(siguiente, etapa + 1) if siguiente else ""
+                return _problem("STAGE_MAX_EXCEEDED", "Kilos",
+                                "Solo quedan {} kg hasta el máximo de la etapa {}. Reduce kilos{}.".format(
+                                    fmt_kg(round(quedan)), etapa, extra),
+                                "Superas el máximo de la etapa. Reduce los kilos.")
+            pendiente = max(0.0, etapas[etapa]["prevista"] - etapas[etapa]["real"])
+            if secundarios[etapa] > pendiente:
+                return _problem("SECONDARY_OVER_PENDING", "Kilos",
+                                "Del pienso secundario solo puedes pedir {} kg en la etapa {}.".format(
+                                    fmt_kg(round(pendiente)), etapa),
+                                "Demasiados kilos de pienso secundario.")
+
+    # --- R8: total del pedido
+    total = sum(k for _, _, k, _ in plano)
+    if total < KILOS_MIN_PEDIDO:
+        return _problem("TOTAL_UNDER_MIN", "Kilos",
+                        "El total es {} kg. El mínimo son 5000 kg. Añade kilos.".format(fmt_kg(total)),
+                        "El pedido no llega al mínimo de cinco mil kilos.")
+    if total > KILOS_MAX_PEDIDO:
+        return _problem("TOTAL_OVER_MAX", "Kilos",
+                        "El total es {} kg. El máximo son 27000 kg. Reduce kilos.".format(fmt_kg(total)),
+                        "El pedido supera el máximo de veintisiete mil kilos.")
+
+    pedido["FechaPedido"] = fecha_entrega(ahora, pedido.get("FechaPedido"))
+    pedido["Observaciones"] = str(pedido.get("Observaciones") or "")
+    return None
+
+
+def _pregunta_pienso(info):
+    if not info:
+        return "¿Qué pienso quieres, cuántos kilos y en qué silo?"
+    return "Etapa {}: pienso {} ({}), pendiente {} kg. ¿Qué pienso, kilos y silo?".format(
+        info["etapa"], info["pienso_principal"], info["descripcion"], fmt_kg(round(info["pendiente"])))
+
+
+def resumen(pedido):
+    """Texto corto para la pantalla del reloj."""
+    partes, total = [], 0.0
+    for linea in pedido.get("Lineas") or []:
+        trozos = []
+        for lp in linea.get("LineasPienso") or []:
+            trozos.append("{} kg silo {}".format(lp["Kilos"], lp["Silo"]))
+            total += float(lp["Kilos"])
+        partes.append("{}: {}".format(linea["Pienso"], ", ".join(trozos)))
+    fecha = pedido.get("FechaPedido") or ""
+    fecha_txt = " · Entrega {}/{}".format(fecha[6:8], fecha[4:6]) if len(fecha) == 8 else ""
+    obs = " · Obs: {}".format(pedido["Observaciones"]) if pedido.get("Observaciones") else ""
+    texto = "Granja {} · Lote {} · {} · Total {} kg{}{}. ¿Confirmo?".format(
+        pedido["Granja"], pedido["LoteGranja"], " · ".join(partes), fmt_kg(total), fecha_txt, obs)
+    voz = "Pedido de {} kilos para la granja {}. ¿Confirmo?".format(fmt_kg(total), int(pedido["Granja"]) if str(pedido["Granja"]).isdigit() else pedido["Granja"])
+    return texto, voz
+
+
+def flatten_lines(pedido):
+    return [
+        {"pienso": linea["Pienso"], "kilos": float(lp["Kilos"]) if "." in str(lp["Kilos"]) else int(lp["Kilos"]),
+         "silo": lp["Silo"]}
+        for linea in pedido.get("Lineas") or []
+        for lp in linea.get("LineasPienso") or []
+    ]

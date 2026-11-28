@@ -1,0 +1,278 @@
+import copy
+import unittest
+from datetime import datetime
+
+from PedidoPienso.PedidoPiensoAgent import PedidoPiensoAgent
+from PedidoPienso.pp_matching import resolve
+from PedidoPienso.pp_rules import fecha_entrega, parse_kilos, validate_pedido
+from tests.fakes import FakeHTTPError, fake_pp_api, load_snapshot
+
+AHORA = datetime(2026, 11, 30, 10, 0)  # lunes, antes del corte
+
+
+def pedido(granja, *lineas, lote=""):
+    """lineas: (pienso, [(kilos, silo), ...])"""
+    return [{
+        "Granja": granja, "FechaPedido": "", "LoteGranja": lote, "Observaciones": "",
+        "Lineas": [{"Pienso": p, "LineasPienso": [{"Kilos": str(k), "Silo": str(s)} for k, s in partes]}
+                   for p, partes in lineas],
+    }]
+
+
+def check(pedidos, api=None):
+    return validate_pedido(pedidos, api or fake_pp_api(), ahora=AHORA)
+
+
+def code(res):
+    return res["problem"]["code"] if res["problem"] else "OK"
+
+
+class MatchingTest(unittest.TestCase):
+    def setUp(self):
+        snap = load_snapshot()
+        self.farms = [(f["Granja"], f["Nombre"]) for f in snap["farms"]]
+        self.piensos = list({p["Pienso"]: (p["Pienso"], p["Descripcion"]) for p in snap["piensos"]}.values())
+
+    def test_farm(self):
+        for texto in ("granja 9", "granja nueve", "los olivos", "olibos", "0009"):
+            self.assertEqual(resolve(texto, self.farms)["value"], "0009", texto)
+        self.assertEqual(resolve("can", self.farms)["status"], "choice")
+        self.assertEqual(resolve("granja 99", self.farms)["status"], "none")
+        self.assertEqual(resolve("una granja", self.farms)["status"], "none")
+
+    def test_pienso_y_silo(self):
+        for texto in ("crecimiento 31", "pienso treinta y uno", "CC-31", "cc31", "crecimiento engorde"):
+            self.assertEqual(resolve(texto, self.piensos)["value"], "CC-31", texto)
+        self.assertEqual(resolve("crecimiento", self.piensos)["status"], "choice")
+        silos = [("1", ""), ("2", ""), ("3", "")]
+        self.assertEqual(resolve("silo dos", silos)["value"], "2")
+        self.assertEqual(resolve("silo 7", silos)["status"], "none")
+
+    def test_kilos(self):
+        self.assertEqual(parse_kilos("6.000"), 6000)
+        self.assertEqual(parse_kilos("6000 kg"), 6000)
+        self.assertEqual(parse_kilos("seis mil"), 6000)
+        self.assertLess(parse_kilos("-5000"), 0)
+        self.assertIsNone(parse_kilos(""))
+
+
+class RulesTest(unittest.TestCase):
+    def test_valid_engorde_two_feeds_two_silos(self):
+        # 0001: etapa actual 2 (minimo 9000 alcanzado con 9100) -> se permite etapa 3
+        res = check(pedido("los almendros", ("CC-21", [(3000, 1)]), ("crecimiento 31", [(6000, "dos"), (4000, 3)])))
+        self.assertEqual(code(res), "OK")
+        p = res["pedido"]
+        self.assertEqual((p["Granja"], p["LoteGranja"], p["FechaPedido"]), ("0001", "03", "20261201"))
+        self.assertEqual(p["Lineas"][1]["Pienso"], "CC-31")
+        self.assertEqual(p["Lineas"][1]["LineasPienso"][0], {"Kilos": "6000", "Silo": "2"})
+
+    def test_valid_madres(self):
+        self.assertEqual(code(check(pedido("0006", ("CM-20", [(6000, 2)])))), "OK")
+
+    def test_farm_errors(self):
+        self.assertEqual(code(check(pedido("la dehesilla", ("CC-31", [(6000, 1)])))), "FARM_NOT_VIGENTE")
+        self.assertEqual(code(check(pedido("granja 99"))), "FARM_NOT_FOUND")
+        api = fake_pp_api()
+        def farm_404(granja):
+            raise FakeHTTPError(404)
+        api["get_farm"] = farm_404
+        self.assertEqual(code(check(pedido("0009"), api)), "FARM_NOT_FOUND")
+        dos = pedido("0001", ("CC-31", [(6000, 1)])) + pedido("0009", ("CC-41", [(6000, 1)]))
+        self.assertEqual(code(check(dos)), "MULTI_FARM")
+        self.assertEqual(code(check(pedido(""))), "MISSING")
+
+    def test_lots(self):
+        self.assertEqual(code(check(pedido("0004", ("CC-41", [(6000, 1)])))), "NO_ACTIVE_LOT")
+        res = check(pedido("0002", ("CC-31", [(6000, 1)])))
+        self.assertEqual((code(res), res["problem"]["campo"]), ("CHOICE", "LoteGranja"))
+        self.assertIn("02", res["problem"]["text"])
+        self.assertIn("03", res["problem"]["text"])
+        res = check(pedido("0002", ("CC-31", [(6000, 1)]), lote="lote tres"))
+        self.assertEqual((code(res), res["pedido"]["LoteGranja"]), ("OK", "03"))
+
+    def test_silos_and_capacity(self):
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [(6000, 7)])))), "SILO_NOT_FOUND")
+        # silo 2 de 0001 admite 9000: 5000 + 5000 en dos lineas distintas lo supera
+        res = check(pedido("0001", ("CC-21", [(5000, 2)]), ("CC-31", [(5000, 2)])))
+        self.assertEqual(code(res), "SILO_OVER_CAPACITY")
+
+    def test_kilos_and_totals(self):
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [(0, 1)])))), "KILOS_INVALID")
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [("-500", 1)])))), "KILOS_INVALID")
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [(4999, 1)])))), "TOTAL_UNDER_MIN")
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [(5000, 1)])))), "OK")
+        self.assertEqual(code(check(pedido("0006", ("CM-40", [(15000, 5), (12001, 6)])))), "TOTAL_OVER_MAX")
+        self.assertEqual(code(check(pedido("0006", ("CM-40", [(15000, 5), (12000, 6)])))), "OK")
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [("", 1)])))), "MISSING")
+        self.assertEqual(code(check(pedido("0001", ("CC-31", [(6000, "")])))), "MISSING")
+
+    def test_madres_program(self):
+        self.assertEqual(code(check(pedido("0006", ("CM-40", [(6000, 1)])))), "PIENSO_WRONG_SILO")
+        self.assertEqual(code(check(pedido("0006", ("CC-31", [(6000, 1)])))), "PIENSO_WRONG_CIRCUIT")
+        self.assertEqual(code(check(pedido("0001", ("CM-20", [(6000, 1)])))), "PIENSO_WRONG_CIRCUIT")
+
+    def test_engorde_stage_order(self):
+        # 0001 va por la etapa 2: el pienso de la etapa 1 ya no toca
+        self.assertEqual(code(check(pedido("0001", ("CL-02", [(6000, 1)])))), "PIENSO_WRONG_STAGE")
+
+    def test_engorde_min_to_pass(self):
+        # 0005: etapa 2 Real=4800, minimo 8625 -> faltan 3825 para pasar a la 3
+        res = check(pedido("0005", ("CC-31", [(6000, 3)])))
+        self.assertEqual(code(res), "STAGE_MIN_NOT_REACHED")
+        self.assertIn("3825", res["problem"]["text"])
+        self.assertEqual(code(check(pedido("0005", ("CC-21", [(3000, 2)]), ("CC-31", [(6000, 3)])))),
+                         "STAGE_MIN_NOT_REACHED")
+        # con 4000 de etapa 2 se alcanza el minimo, da igual el orden de las lineas
+        self.assertEqual(code(check(pedido("0005", ("CC-21", [(4000, 2)]), ("CC-31", [(6000, 3)])))), "OK")
+        self.assertEqual(code(check(pedido("0005", ("CC-31", [(6000, 3)]), ("CC-21", [(4000, 2)])))), "OK")
+
+    def test_engorde_max(self):
+        # 0009 = ejemplo de la guia: maximo 35000, Real 33000 -> solo quedan 2000
+        res = check(pedido("0009", ("CC-31", [(5000, 1)])))
+        self.assertEqual(code(res), "STAGE_MAX_EXCEEDED")
+        self.assertIn("2000", res["problem"]["text"])
+        self.assertEqual(code(check(pedido("0009", ("CC-31", [(2000, 1)]), ("CC-41", [(6000, 2)])))), "OK")
+
+    def test_medicated_last_stage(self):
+        snap = load_snapshot()
+        snap["lots"]["0004"][0]["Estado"] = True  # 0004 va por la etapa 4 (ultima)
+        res = check(pedido("0004", ("CL-03", [(6000, 1)])), fake_pp_api(snap))
+        self.assertEqual(code(res), "MEDICATED_LAST_STAGE")
+        self.assertEqual(code(check(pedido("0004", ("CC-41", [(6000, 1)])), fake_pp_api(snap))), "OK")
+
+    def test_secondary_feeds(self):
+        # 0002: etapa 3, pendiente 23000-11200 = 11800
+        self.assertEqual(code(check(pedido("0002", ("CC-32", [(5000, 1)]), lote="02"))), "OK")
+        self.assertEqual(code(check(pedido("0002", ("CC-32", [(10000, 1), (2000, 2)]), lote="02"))),
+                         "SECONDARY_OVER_PENDING")
+        self.assertEqual(code(check(pedido("0002", ("CC-22", [(5000, 1)]), lote="02"))), "SECONDARY_NOT_ALLOWED")
+
+    def test_brain_error(self):
+        res = check(pedido("0001", ("CC-31", [(6000, 1)])), fake_pp_api(fail={"get_farm_silos"}))
+        self.assertEqual(code(res), "BRAIN_ERROR")
+
+    def test_fecha_entrega(self):
+        f = fecha_entrega
+        self.assertEqual(f(datetime(2026, 11, 30, 12, 59)), "20261201")  # lunes antes del corte
+        self.assertEqual(f(datetime(2026, 11, 30, 13, 0)), "20261202")
+        self.assertEqual(f(datetime(2026, 12, 3, 13, 0)), "20261207")  # jueves tarde -> sabado -> lunes
+        self.assertEqual(f(datetime(2026, 12, 4, 12, 0)), "20261207")  # viernes -> lunes
+        self.assertEqual(f(datetime(2026, 12, 4, 14, 0)), "20261208")  # viernes tarde -> martes
+        self.assertEqual(f(datetime(2026, 12, 6, 13, 0)), "20261208")  # domingo tarde -> martes
+        self.assertEqual(f(datetime(2026, 11, 30, 10, 0), "20261210"), "20261210")
+        self.assertEqual(f(datetime(2026, 11, 30, 10, 0), "20261212"), "20261214")  # sabado -> lunes
+        self.assertEqual(f(datetime(2026, 11, 30, 14, 0), "20261212"), "20261215")  # sabado -> martes
+        self.assertEqual(f(datetime(2026, 11, 30, 10, 0), "20261101"), "20261201")  # pasada -> calculada
+
+
+def llm(estado, pedidos=None, validado="No"):
+    return {"ModelName": "PedidoPienso",
+            "ModelParms": {"Pedido": pedidos or [], "Estado": estado, "Validado": validado},
+            "Message_text": "llm", "Message_voice": "llm"}
+
+
+def turn(text, llm_json, prev=None, api=None):
+    api = api or fake_pp_api()
+    agent = PedidoPiensoAgent({"user_text": text, "previous_state": prev}, api)
+    agent.set_llm_response(llm_json)
+    agent.validateResponse()
+    agent.processResponse()
+    return agent.build_result(), api
+
+
+VALIDO = pedido("0001", ("CC-31", [(6000, 1), (4000, 2)]))
+
+
+class FlowTest(unittest.TestCase):
+    def test_full_order(self):
+        out, api = turn("granja 1, seis mil de crecimiento 31 en el silo 1 y cuatro mil en el 2", llm("PP_CAPTURE", VALIDO))
+        state = out["agent_state"]
+        self.assertEqual(state["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertEqual(state["ModelParms"]["Validado"], "Si")
+        self.assertIn("Total 10000 kg", out["reply"])
+        self.assertEqual(api["created"], [])
+
+        # en el "si" el LLM reordena las lineas: se crea lo que el usuario vio
+        reordenado = copy.deepcopy(VALIDO)
+        reordenado[0]["Lineas"][0]["LineasPienso"].reverse()
+        out, api = turn("sí", llm("PP_CREATE", reordenado), prev=state)
+        self.assertTrue(out["delete_conversation"])
+        self.assertEqual(len(api["created"]), 1)
+        self.assertEqual(api["created"][0]["lineas"],
+                         [{"pienso": "CC-31", "kilos": 6000, "silo": "1"}, {"pienso": "CC-31", "kilos": 4000, "silo": "2"}])
+        self.assertEqual(api["created"][0]["lote_granja"], "03")
+        self.assertIn("Pedido 1000 creado", out["reply"])
+
+    def test_no_create_without_confirm(self):
+        out, api = turn("sí", llm("PP_CREATE", VALIDO, validado="Si"))
+        self.assertEqual(api["created"], [])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+
+    def test_invalid_order_stays_in_capture(self):
+        out, api = turn("granja 7", llm("PP_CREATE", pedido("0007", ("CC-31", [(6000, 1)])), validado="Si"))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+        self.assertEqual(out["agent_state"]["ModelParms"]["Validado"], "No")
+        self.assertIn("no está vigente", out["reply"])
+        self.assertFalse(out["delete_conversation"])
+        self.assertEqual(api["created"], [])
+
+    def test_exit_from_any_state(self):
+        confirm, _ = turn("x", llm("PP_CAPTURE", VALIDO))
+        for prev in (None, confirm["agent_state"]):
+            for word in ("salir", "Cancelar", "terminar."):
+                out, api = turn(word, llm("PP_CAPTURE", VALIDO), prev=prev)
+                self.assertTrue(out["delete_conversation"], word)
+                self.assertEqual(api["created"], [])
+
+    def test_no_in_confirm_goes_back_to_capture(self):
+        confirm, _ = turn("x", llm("PP_CAPTURE", VALIDO))
+        out, api = turn("no", llm("PP_CONFIRM", VALIDO), prev=confirm["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")
+        self.assertEqual(api["created"], [])
+
+    def test_change_in_confirm_shows_new_summary(self):
+        confirm, _ = turn("x", llm("PP_CAPTURE", VALIDO))
+        nuevo = pedido("0001", ("CC-31", [(7000, 1)]))
+        out, api = turn("mejor siete mil en el silo uno", llm("PP_CAPTURE", nuevo), prev=confirm["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertIn("Total 7000 kg", out["reply"])
+        self.assertEqual(api["created"], [])
+
+    def test_create_failure_does_not_announce_success(self):
+        confirm, _ = turn("x", llm("PP_CAPTURE", VALIDO))
+        out, _ = turn("sí", llm("PP_CREATE", VALIDO), prev=confirm["agent_state"],
+                      api=fake_pp_api(fail={"create_pedido"}))
+        self.assertNotIn("creado", out["reply"])
+        self.assertFalse(out["delete_conversation"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+
+    def test_broken_llm_json(self):
+        for broken in (None, "texto", {"ModelParms": "x"}, {}):
+            out, _ = turn("hola", broken)
+            self.assertIn("No te he entendido", out["reply"])
+        out, _ = turn("hola", llm("PP_INVENTADO", VALIDO))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+
+    def test_greeting_waits(self):
+        out, _ = turn("hola", llm("PP_WAITING_REQUEST"))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_WAITING_REQUEST")
+
+    def test_llm_drops_order_keeps_previous(self):
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        self.assertIn("Etapa 2", capture["reply"])  # mensaje informativo de la granja
+        out, _ = turn("eh", llm("PP_CAPTURE", []), prev=capture["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")
+
+    def test_info_states_keep_order(self):
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        for estado in ("PP_INFO_FARMS", "PP_INFO_SILOS", "PP_INFO_PROGRAM", "PP_INFO_PEDIDO"):
+            out, api = turn("info", llm(estado, []), prev=capture["agent_state"])
+            self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE", estado)
+            self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")
+            self.assertEqual(api["created"], [])
+        self.assertIn("Silos de 0001", turn("silos", llm("PP_INFO_SILOS", []), prev=capture["agent_state"])[0]["reply"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -111,6 +111,13 @@ Regras de colaboração:
 
 ### 5.1 `validatePedido(pedido) -> dict` (A implementa, B consome)
 
+> **Implementado (2026-11-28, `feat/pedido-pienso`)** — contrato simplificado: como a precedência mostra
+> um problema por vez, `pp_rules.validate_pedido` devolve `{"ok", "pedido", "problem", "info"}` com
+> `problem = None | {"code", "campo", "text", "voice"}`. Códigos extras: `MISSING` (falta dado),
+> `CHOICE` (opções no `text`), `SECONDARY_OVER_PENDING` (opcional 4). Fakes de teste usam o snapshot
+> real do Brain (`tests/brain_snapshot.json`): `Silo` e `Etapa` do programa vêm como **string**,
+> `Prevista/Real` como float, e o catálogo repete piensos em várias etapas (`CL-01`, `CL-03`).
+
 `PedidoPiensoAgent.validatePedido` vira uma linha que delega a `pp_rules.validate_pedido(pedido, self.brain_api)`.
 
 ```python
