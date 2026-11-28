@@ -16,6 +16,7 @@ from flask import g, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import app  # noqa: E402  (app.py stays untouched; we only wrap it)
+from tools.unoq import leds  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 
@@ -70,6 +71,8 @@ app.call_llm_json = timed_call_llm_json  # run_llm_agent looks it up on the modu
 @app.app.before_request
 def start_timer():
     g.t0 = time.time()
+    if request.path == "/agent":
+        leds.thinking()
 
 
 @app.app.after_request
@@ -80,6 +83,7 @@ def log_turn(response):
         payload = request.get_json(silent=True) or {}
         body = response.get_json(silent=True) or {}
         parms = (body.get("agent_state") or {}).get("ModelParms") or {}
+        leds.finished(response.status_code, parms.get("Estado"), body.get("delete_conversation"), g.get("llm_error"))
         with connect() as con:
             con.execute(
                 "INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -104,6 +108,7 @@ def log_turn(response):
 
 
 if __name__ == "__main__":
+    leds.start()  # only here: tests and CI import this module without the board's LEDs
     # Same as app.py's __main__ block.
     app.logger.info("Iniciando agente participante | device_id=%s | port=%s | endpoint=%s | db=%s",
                     app.DEVICE_ID, app.LOCAL_PORT, app.PUBLIC_ENDPOINT_URL, DB)
