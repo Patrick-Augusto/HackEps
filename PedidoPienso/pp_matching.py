@@ -81,6 +81,12 @@ def _prefix_match(palabras, descripcion):
     return bool(palabras) and all(any(c.startswith(p) for c in cand) for p in palabras)
 
 
+def _coincidencias(palabras, descripcion):
+    """Cuantas palabras dichas (de 3+ letras, para ignorar "a", "me") salen en la descripcion."""
+    cand = _palabras(descripcion)
+    return sum(any(c.startswith(p) for c in cand) for p in palabras if len(p) >= 3)
+
+
 def _result(status, value=None, opciones=None):
     return {"status": status, "value": value, "opciones": (opciones or [])[:MAX_OPCIONES]}
 
@@ -111,6 +117,11 @@ def resolve(texto, candidatos):
         if len(hits) > 1 and palabras:
             hits = [c for c in hits if _prefix_match(palabras, descripciones[c] + " " + c)] or hits
         if len(hits) == 1:
+            # Numero y nombre se contradicen ("granja 9 los olmos"): preguntar, no elegir.
+            propias = _coincidencias(palabras, descripciones[hits[0]])
+            otros = [c for c, d in descripciones.items() if _coincidencias(palabras, d) > propias]
+            if otros:
+                return _result("choice", opciones=[etiquetas[c] for c in hits + otros])
             return _result("ok", hits[0])
         if hits:
             return _result("choice", opciones=[etiquetas[c] for c in hits])
