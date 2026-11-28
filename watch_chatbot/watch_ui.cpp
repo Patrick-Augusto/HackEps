@@ -51,7 +51,7 @@ uint16_t uiColorMutedText() {
 // ---------------------------------------------------------------- font text
 // Barlow GFX fonts hold Latin-1 glyphs; incoming text is UTF-8.
 static uint16_t uiScreenBg = RGB565_BLACK;   // background of the screen being drawn
-static const int UI_MARGIN = 30;             // keeps text clear of the rounded corners
+static const int UI_MARGIN = 44;             // keeps text clear of the rounded corners
 
 String uiToLatin1(const String& text) {
   String out = "";
@@ -85,19 +85,111 @@ int uiTextWidth(const GFXfont *font, const String& latin1) {
   return width;
 }
 
-// Draws UTF-8 text with its baseline at y.
-void uiText(const GFXfont *font, const String& utf8, int x, int baselineY, uint16_t color) {
-  gfx->setFont(font);
-  gfx->setTextSize(1);
-  gfx->setTextWrap(false);
-  gfx->setTextColor(color);
-  gfx->setCursor(x, baselineY);
-  gfx->print(uiToLatin1(utf8));
+// The CO5300 panel drops writes whose window has an odd width/height (1-px pixels
+// and hairlines vanish or band). So text is rasterized into RAM and pushed as one
+// even-aligned block, and every shape is built from 2-px rows.
+static uint16_t uiLineBuf[410 * 48];  // one strip of a text line, ~39 KB
+
+void uiRect(int x, int y, int w, int h, uint16_t color) {
+  const int x0 = max(0, x & ~1);
+  const int y0 = max(0, y & ~1);
+  const int x1 = min((int)gfx->width(), (x + w + 1) & ~1);
+  const int y1 = min((int)gfx->height(), (y + h + 1) & ~1);
+  if (x1 > x0 && y1 > y0) {
+    gfx->fillRect(x0, y0, x1 - x0, y1 - y0, color);
+  }
 }
 
-void uiTextCentered(const GFXfont *font, const String& utf8, int baselineY, uint16_t color) {
+// Rounded rect from 2-row bands; rows outside [clipTop, clipBottom) are skipped.
+void uiRoundRectClipped(int x, int y, int w, int h, int r, uint16_t color, int clipTop, int clipBottom) {
+  r = min(r, min(w, h) / 2);
+  for (int row = 0; row < h; row += 2) {
+    const int rowY = y + row;
+    if (rowY + 2 <= clipTop || rowY >= clipBottom) {
+      continue;
+    }
+    int dy = 0;
+    if (row < r) {
+      dy = r - row - 1;
+    } else if (row >= h - r) {
+      dy = row - (h - r) + 1;
+    }
+    const int inset = dy > 0 ? r - (int)sqrtf((float)(r * r - dy * dy)) : 0;
+    uiRect(x + inset, max(rowY, clipTop), w - inset * 2, min(2, clipBottom - max(rowY, clipTop)), color);
+  }
+}
+
+void uiRoundRect(int x, int y, int w, int h, int r, uint16_t color) {
+  uiRoundRectClipped(x, y, w, h, r, color, 0, gfx->height());
+}
+
+// Draws UTF-8 text with its baseline at y on a known background color.
+void uiText(const GFXfont *font, const String& utf8, int x, int baselineY, uint16_t color, uint16_t bg) {
+  const String s = uiToLatin1(utf8);
+  int top = 0;
+  int bottom = 0;
+  int right = 0;
+  int pen = 0;
+  for (size_t i = 0; i < s.length(); i++) {
+    const uint8_t c = (uint8_t)s[i];
+    if (c < font->first || c > font->last) {
+      continue;
+    }
+    const GFXglyph& g = font->glyph[c - font->first];
+    top = min(top, (int)g.yOffset);
+    bottom = max(bottom, (int)g.yOffset + g.height);
+    right = max(right, pen + g.xOffset + g.width);
+    pen += g.xAdvance;
+  }
+  right = max(right, pen);
+  if (right <= 0 || bottom <= top) {
+    return;
+  }
+
+  const int x0 = max(0, x & ~1);
+  const int lineW = min((int)gfx->width() - x0, ((x + right - x0) + 1) & ~1);
+  const int y0 = max(0, (baselineY + top) & ~1);
+  const int y1 = min((int)gfx->height(), (baselineY + bottom + 1) & ~1);
+  if (lineW <= 0 || y1 <= y0) {
+    return;
+  }
+  const int stripRows = ((int)(sizeof(uiLineBuf) / sizeof(uiLineBuf[0])) / lineW) & ~1;
+
+  for (int stripY = y0; stripY < y1; stripY += stripRows) {
+    const int rows = min(stripRows, y1 - stripY);
+    for (int i = 0; i < lineW * rows; i++) {
+      uiLineBuf[i] = bg;
+    }
+    int penX = x;
+    for (size_t i = 0; i < s.length(); i++) {
+      const uint8_t c = (uint8_t)s[i];
+      if (c < font->first || c > font->last) {
+        continue;
+      }
+      const GFXglyph& g = font->glyph[c - font->first];
+      const uint8_t *bits = font->bitmap + g.bitmapOffset;
+      int bit = 0;
+      for (int gy = 0; gy < g.height; gy++) {
+        const int py = baselineY + g.yOffset + gy - stripY;
+        for (int gx = 0; gx < g.width; gx++, bit++) {
+          if (py < 0 || py >= rows || !(bits[bit >> 3] & (0x80 >> (bit & 7)))) {
+            continue;
+          }
+          const int px = penX + g.xOffset + gx - x0;
+          if (px >= 0 && px < lineW) {
+            uiLineBuf[py * lineW + px] = color;
+          }
+        }
+      }
+      penX += g.xAdvance;
+    }
+    gfx->draw16bitRGBBitmap(x0, stripY, uiLineBuf, lineW, rows);
+  }
+}
+
+void uiTextCentered(const GFXfont *font, const String& utf8, int baselineY, uint16_t color, uint16_t bg) {
   const int width = uiTextWidth(font, uiToLatin1(utf8));
-  uiText(font, utf8, max(0, (gfx->width() - width) / 2), baselineY, color);
+  uiText(font, utf8, max(0, (gfx->width() - width) / 2), baselineY, color, bg);
 }
 
 // Word wrap by pixel width. Returns the number of lines written.
@@ -131,9 +223,9 @@ int uiWrap(const GFXfont *font, const String& utf8, int maxWidth, String lines[]
 // Bottom pill: the one place for hints and status messages.
 void uiPill(const String& text, uint16_t bg, uint16_t fg) {
   const int h = 54;
-  const int y = gfx->height() - h - 22;
-  gfx->fillRoundRect(24, y, gfx->width() - 48, h, 18, bg);
-  uiTextCentered(&WatchFontSmall, text, y + 36, fg);
+  const int y = gfx->height() - h - 38;
+  uiRoundRect(40, y, gfx->width() - 80, h, 18, bg);
+  uiTextCentered(&WatchFontSmall, text, y + 36, fg, bg);
 }
 
 void uiStatusPill(const String& fallback) {
@@ -153,16 +245,15 @@ void uiStatusPill(const String& fallback) {
 }
 
 // Silo gauge: rounded roof, body outline and a fill level (0-100).
+// Mini silo (battery): roof band, outline and a fill level (0-100), all 2-px aligned.
 void uiSilo(int x, int y, int w, int h, int level, uint16_t fill, uint16_t outline) {
-  const int stroke = max(2, w / 20);
-  const int roof = max(5, h / 9);
-  gfx->fillRoundRect(x - stroke, y - roof, w + stroke * 2, roof * 2, roof, outline);
-  gfx->fillRoundRect(x, y, w, h, stroke * 3, outline);
-  gfx->fillRoundRect(x + stroke, y + stroke, w - stroke * 2, h - stroke * 2, stroke * 2, uiScreenBg);
-  const int inner = h - stroke * 4;
-  const int filled = (inner * constrain(level, 0, 100)) / 100;
+  uiRoundRect(x - 2, y - 6, w + 4, 6, 3, outline);
+  uiRect(x, y, w, h, outline);
+  uiRect(x + 2, y, w - 4, h - 2, uiScreenBg);
+  const int inner = h - 6;
+  const int filled = ((inner * constrain(level, 0, 100)) / 100) & ~1;
   if (filled > 0) {
-    gfx->fillRoundRect(x + stroke * 2, y + stroke * 2 + inner - filled, w - stroke * 4, filled, stroke, fill);
+    uiRect(x + 4, y + 2 + inner - filled, w - 8, filled, fill);
   }
 }
 
@@ -175,14 +266,14 @@ void uiTopBar() {
     localtime_r(&now, &t);
     char hhmm[6];
     snprintf(hhmm, sizeof(hhmm), "%02d:%02d", t.tm_hour, t.tm_min);
-    uiText(&WatchFontText, hhmm, x, 42, uiColorChalk());
+    uiText(&WatchFontText, hhmm, x, 54, uiColorChalk(), uiScreenBg);
     x += uiTextWidth(&WatchFontText, hhmm) + 16;
   }
   if (WiFi.status() == WL_CONNECTED) {
-    gfx->fillCircle(x + 6, 32, 6, uiColorField());
-    uiText(&WatchFontSmall, "Conectado", x + 18, 41, uiColorDust());
+    uiRoundRect(x, 38, 12, 12, 6, uiColorField());
+    uiText(&WatchFontSmall, "Conectado", x + 18, 53, uiColorDust(), uiScreenBg);
   } else {
-    uiText(&WatchFontSmall, "Sin WiFi", x, 41, uiColorOxide());
+    uiText(&WatchFontSmall, "Sin WiFi", x, 53, uiColorOxide(), uiScreenBg);
   }
   drawBatteryIndicator();
 }
@@ -633,10 +724,10 @@ void drawBatteryIndicator() {
   const uint16_t bg = (uiMode == UI_MODE_CHAT) ? uiScreenBg : uiColorInk();
   const uint16_t fg = (bg == uiColorInk()) ? uiColorChalk() : uiColorInk();
   const int siloW = 18;
-  const int siloH = 22;
+  const int siloH = 24;
   const int siloX = gfx->width() - UI_MARGIN - siloW;
-  const int siloY = 18;
-  gfx->fillRect(siloX - 84, 8, 84 + siloW + 6, 40, bg);
+  const int siloY = 30;
+  uiRect(siloX - 84, 18, 84 + siloW + 6, 42, bg);
 
   String label = batteryPercent >= 0 ? String(batteryPercent) + "%" : String("--%");
   if (batteryCharging) {
@@ -645,7 +736,7 @@ void drawBatteryIndicator() {
   const uint16_t level = (batteryPercent >= 0 && batteryPercent <= 20) ? uiColorOxide() : uiColorField();
   const uint16_t savedBg = uiScreenBg;
   uiScreenBg = bg;
-  uiText(&WatchFontSmall, label, siloX - 10 - uiTextWidth(&WatchFontSmall, label), 38, fg);
+  uiText(&WatchFontSmall, label, siloX - 10 - uiTextWidth(&WatchFontSmall, label), 50, fg, bg);
   uiSilo(siloX, siloY, siloW, siloH, max(batteryPercent, 0), level, fg);
   uiScreenBg = savedBg;
 }
@@ -807,7 +898,7 @@ void showMessage(const String& msg, uint16_t color, int textSize) {
   const int lineHeight = 52;
   const int firstBaseline = (gfx->height() - count * lineHeight) / 2 + 38;
   for (int i = 0; i < count; i++) {
-    uiTextCentered(&WatchFontTitle, lines[i], firstBaseline + i * lineHeight, fg);
+    uiTextCentered(&WatchFontTitle, lines[i], firstBaseline + i * lineHeight, fg, uiScreenBg);
   }
   drawBatteryIndicator();
 }
@@ -948,7 +1039,7 @@ void clearChatHistory() {
 }
 
 int chatContentMaxWidth() {
-  return (gfx->width() * 84) / 100 - (CHAT_BUBBLE_TEXT_PADDING_X * 2);
+  return (gfx->width() * 78) / 100 - (CHAT_BUBBLE_TEXT_PADDING_X * 2);
 }
 
 int chatBubbleHeightForMessage(int messageIndex) {
@@ -983,41 +1074,7 @@ void fillChatBubbleClipped(
   int cornerRadius,
   uint16_t color
 ) {
-  const bool topVisible = (bubbleY >= visibleTop);
-  const bool bottomVisible = (bubbleBottom <= visibleBottom);
-  const int visibleHeight = visibleBottom - visibleTop;
-
-  if (visibleHeight <= cornerRadius * 2) {
-    const int visibleRadius = min(cornerRadius, visibleHeight / 2);
-    gfx->fillRoundRect(bubbleX, visibleTop, bubbleWidth, visibleHeight, visibleRadius, color);
-    return;
-  }
-
-  if (topVisible && bottomVisible) {
-    gfx->fillRoundRect(bubbleX, bubbleY, bubbleWidth, bubbleBottom - bubbleY, cornerRadius, color);
-    return;
-  }
-
-  if (!topVisible && !bottomVisible) {
-    gfx->fillRect(bubbleX, visibleTop, bubbleWidth, visibleBottom - visibleTop, color);
-    return;
-  }
-
-  if (bottomVisible) {
-    const int roundedBottomTop = bubbleBottom - (cornerRadius * 2);
-    const int bodyBottom = bubbleBottom - cornerRadius;
-    if (bodyBottom > visibleTop) {
-      gfx->fillRect(bubbleX, visibleTop, bubbleWidth, bodyBottom - visibleTop, color);
-    }
-    gfx->fillRoundRect(bubbleX, roundedBottomTop, bubbleWidth, cornerRadius * 2, cornerRadius, color);
-    return;
-  }
-
-  const int bodyTop = bubbleY + cornerRadius;
-  gfx->fillRoundRect(bubbleX, bubbleY, bubbleWidth, cornerRadius * 2, cornerRadius, color);
-  if (visibleBottom > bodyTop) {
-    gfx->fillRect(bubbleX, bodyTop, bubbleWidth, visibleBottom - bodyTop, color);
-  }
+  uiRoundRectClipped(bubbleX, bubbleY, bubbleWidth, bubbleBottom - bubbleY, cornerRadius, color, visibleTop, visibleBottom);
 }
 
 int totalChatContentHeight() {
@@ -1077,7 +1134,7 @@ void drawReminderOverlay() {
   // Full-screen alarm in straw: big time, the text, and how to close it.
   uiScreenBg = uiColorStraw();
   gfx->fillScreen(uiScreenBg);
-  uiText(&WatchFontSmall, "Aviso", UI_MARGIN + 6, 84, uiColorInk());
+  uiText(&WatchFontSmall, "Aviso", UI_MARGIN + 6, 96, uiColorInk(), uiScreenBg);
 
   // scheduledAt arrives as ISO ("2026-11-28T17:00:00") or "2026-11-28 17:00".
   const String& at = reminderOverlay.scheduledAt;
@@ -1085,14 +1142,14 @@ void drawReminderOverlay() {
   const String hhmm = (sep > 0) ? at.substring(sep + 1, sep + 6) : String("");
   int textBaseline = 160;
   if (hhmm.length() == 5 && hhmm[2] == ':') {
-    uiText(&WatchFontClock, hhmm, UI_MARGIN - 4, 230, uiColorInk());
+    uiText(&WatchFontClock, hhmm, UI_MARGIN - 4, 236, uiColorInk(), uiScreenBg);
     textBaseline = 300;
   }
 
   String lines[3];
   const int count = uiWrap(&WatchFontTitle, reminderOverlay.text, gfx->width() - UI_MARGIN * 2, lines, 3);
   for (int i = 0; i < count; i++) {
-    uiText(&WatchFontTitle, lines[i], UI_MARGIN + 4, textBaseline + i * 50, uiColorInk());
+    uiText(&WatchFontTitle, lines[i], UI_MARGIN + 4, textBaseline + i * 48, uiColorInk(), uiScreenBg);
   }
   uiPill("PWR para cerrar", uiColorInk(), uiColorStraw());
   drawBatteryIndicator();
@@ -1165,7 +1222,7 @@ void drawChatMessages() {
     for (int lineIndex = 0; lineIndex < lineCount; lineIndex++) {
       const int baseline = bubbleY + padTop + textAscent + (lineIndex * CHAT_LINE_HEIGHT);
       if (baseline - textAscent >= viewportTop && baseline + textDescent <= viewportBottom) {
-        uiText(&WatchFontText, lines[lineIndex], bubbleX + CHAT_BUBBLE_TEXT_PADDING_X, baseline, textColor);
+        uiText(&WatchFontText, lines[lineIndex], bubbleX + CHAT_BUBBLE_TEXT_PADDING_X, baseline, textColor, bubbleColor);
       }
     }
 
@@ -1191,7 +1248,7 @@ void drawChatScrollbar() {
   const int thumb = max(28, (track * track) / total);
   const int maxOffset = total - track;
   const int y = top + ((track - thumb) * (maxOffset - chatScrollOffset)) / maxOffset;
-  gfx->fillRoundRect(gfx->width() - 12, y, 5, thumb, 2, uiColorDust());
+  uiRoundRect(gfx->width() - 26, y, 6, thumb, 3, uiColorDust());
 }
 
 void renderChatScreen() {
@@ -1207,9 +1264,9 @@ void renderChatScreen() {
   uiScreenBg = uiColorInk();
   gfx->fillScreen(uiScreenBg);
   if (chatHistoryCount == 0) {
-    uiTextCentered(&WatchFontTitle, "Pulsa BOOT", 220, uiColorChalk());
-    uiTextCentered(&WatchFontText, "y habla", 266, uiColorChalk());
-    uiTextCentered(&WatchFontSmall, "Pide pienso o crea un aviso", 330, uiColorDust());
+    uiTextCentered(&WatchFontTitle, "Pulsa BOOT", 220, uiColorChalk(), uiScreenBg);
+    uiTextCentered(&WatchFontText, "y habla", 266, uiColorChalk(), uiScreenBg);
+    uiTextCentered(&WatchFontSmall, "Pide pienso o crea un aviso", 330, uiColorDust(), uiScreenBg);
   } else {
     drawChatMessages();
     gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiScreenBg);
