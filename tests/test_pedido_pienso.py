@@ -297,7 +297,9 @@ class SplitTest(unittest.TestCase):
         self.assertEqual(len(check(VALIDO)["pedidos"]), 1)
         res = self.assert_split(GRANDE, 2, 30000)
         self.assertEqual([kilos(p) for p in res["pedidos"]], [15000, 15000])
-        self.assert_split(pedido("0006", ("CM-40", [(15000, 5), (12001, 6)])), 2, 27001)
+        # 1 kg sobre el maximo: reparto a partes iguales, ningun trozo cae por debajo de 5000
+        res = self.assert_split(pedido("0006", ("CM-40", [(15000, 5), (12001, 6)])), 2, 27001)
+        self.assertEqual([kilos(p) for p in res["pedidos"]], [13501, 13500])
         # dividir no salta la capacidad: se comprueba sobre el total antes de partir
         res = check(pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)])))
         self.assertEqual(code(res), "SILO_OVER_CAPACITY")
