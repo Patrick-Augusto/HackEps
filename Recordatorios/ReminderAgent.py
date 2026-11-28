@@ -2,13 +2,6 @@ import re
 import unicodedata
 from datetime import datetime
 
-try:
-    from zoneinfo import ZoneInfo
-
-    SPAIN_TZ = ZoneInfo("Europe/Madrid")
-except Exception:  # ponytail: no tz database, fall back to the laptop clock
-    SPAIN_TZ = None
-
 
 DATE_FORMATS = ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%y", "%d/%m/%y")
 TIME_FORMATS = ("%H:%M", "%H:%M:%S", "%H.%M", "%Hh%M", "%H")
@@ -16,16 +9,18 @@ EXIT_WORDS = {
     "salir", "sal", "salte", "terminar", "termina", "terminado", "fin", "adios",
     "cancelar", "cancela", "cerrar", "cierra", "exit", "nada", "nada mas", "ya esta",
 }
+YES_WORDS = {"si", "si confirmo", "confirmo", "confirma", "vale", "adelante", "ok", "de acuerdo",
+             "si adelante", "correcto", "crealo", "si crealo", "perfecto"}
+NO_WORDS = {"no", "no gracias", "espera"}
 TONE_WORDS = {"1": "tono1", "uno": "tono1", "2": "tono2", "dos": "tono2", "3": "tono3", "tres": "tono3"}
 MAX_TEXT_LENGTH = 120
 LIST_LIMIT = 5
 
 
 def now_spain():
-    """Current Spanish wall-clock time as a naive datetime (the watch runs on CET/CEST)."""
-    if SPAIN_TZ is None:
-        return datetime.now()
-    return datetime.now(SPAIN_TZ).replace(tzinfo=None)
+    """Spanish wall-clock time. SDD §7.2: the demo laptop runs in Europe/Madrid, and this is the
+    same clock app.py injects into the prompt, so there is exactly one notion of "now"."""
+    return datetime.now()
 
 
 def plain_text(value):
@@ -176,6 +171,29 @@ class ReminderAgent:
         if proposed in ("REM_INFO_LIST", "REM_CANCEL"):
             return  # resolved against Brain in processResponse
 
+        # SDD §5.4: the confirmed snapshot IS prevState. On "sí" we create what the user saw,
+        # not the LLM's re-emission (it may drift); new data in the message means a new summary.
+        prev_reminder = self.normalize_reminder(prev_parms.get("Reminder"))
+        confirming = prev_parms.get("Estado") == "REM_CONFIRM" and prev_parms.get("Validado") == "Si"
+        if confirming:
+            said = plain_text(self.userMessageText)
+            unchanged = self.same_reminder(reminder, prev_reminder)
+            if said in YES_WORDS or (proposed == "REM_CREATE" and unchanged):
+                parms["Reminder"] = prev_reminder
+                snapshot = self.validateReminder(prev_reminder)
+                if snapshot["ok"]:
+                    parms["Estado"] = "REM_CREATE"
+                    parms["Validado"] = "Si"
+                else:  # e.g. the time passed while the user was deciding
+                    parms["Estado"] = "REM_CAPTURE"
+                    self.set_message(snapshot["error"], snapshot["voice"])
+                return
+            if said in NO_WORDS or (proposed == "REM_CAPTURE" and unchanged):
+                parms["Reminder"] = prev_reminder
+                parms["Estado"] = "REM_CAPTURE"
+                self.set_message("Vale. ¿Qué quieres cambiar? Fecha, hora, texto o tono.", "¿Qué quieres cambiar?")
+                return
+
         validation = self.validateReminder(reminder)
         has_data = bool(reminder["Fecha"] or reminder["Hora"] or reminder["Texto"])
 
@@ -185,27 +203,17 @@ class ReminderAgent:
                 self.set_message(validation["error"], validation["voice"])
             return
 
-        prev_reminder = self.normalize_reminder(prev_parms.get("Reminder"))
-        same_as_confirmed = (
-            str(prev_parms.get("Estado")) == "REM_CONFIRM"
-            and self.validateReminder(prev_reminder).get("scheduled_at") == validation["scheduled_at"]
-            and prev_reminder["Texto"] == reminder["Texto"]
-            and prev_reminder["Tono"] == reminder["Tono"]
-        )
-
-        if proposed == "REM_CREATE" and same_as_confirmed:
-            parms["Estado"] = "REM_CREATE"
-            parms["Validado"] = "Si"
-            return
-
-        if proposed == "REM_CAPTURE" and same_as_confirmed:
-            # User said "no" to an unchanged summary: ask what to change.
-            parms["Estado"] = "REM_CAPTURE"
-            self.set_message("Vale. ¿Qué quieres cambiar? Fecha, hora, texto o tono.", "¿Qué quieres cambiar?")
-            return
-
         parms["Estado"] = "REM_CONFIRM"
+        parms["Validado"] = "Si"
         self.set_message(self.summary(reminder, validation["moment"]), "¿Lo creo? Di sí o no.")
+
+    def same_reminder(self, a, b):
+        """Same instant/text/tone, tolerant to format drift ("9:00" vs "09:00")."""
+        return (
+            a["Texto"] == b["Texto"]
+            and a["Tono"] == b["Tono"]
+            and self.validateReminder(a)["scheduled_at"] == self.validateReminder(b)["scheduled_at"]
+        )
 
     def validateReminder(self, reminder):
         """Returns {"ok", "scheduled_at", "moment", "error", "voice"}."""
