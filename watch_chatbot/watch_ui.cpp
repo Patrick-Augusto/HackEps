@@ -1,41 +1,183 @@
 #include "watch_app.h"
+#include "watch_fonts.h"
+
+// Visual system: see docs/watch_ui_mockup.html. One meaning per color:
+// water = listening, straw = attention/alarm, field = ok, oxide = errors only.
+uint16_t uiColorInk() { return RGB565_BLACK; }                 // AMOLED black
+uint16_t uiColorSoil() { return gfx->color565(42, 38, 32); }   // panels, pills
+uint16_t uiColorDust() { return gfx->color565(156, 148, 131); }
+uint16_t uiColorChalk() { return gfx->color565(237, 237, 230); }
+uint16_t uiColorStraw() { return gfx->color565(242, 181, 68); }
+uint16_t uiColorField() { return gfx->color565(140, 198, 63); }
+uint16_t uiColorWater() { return gfx->color565(63, 167, 214); }
+uint16_t uiColorOxide() { return gfx->color565(226, 85, 59); }
 
 uint16_t uiColorBackground() {
-  return gfx->color565(7, 12, 28);
+  return uiColorInk();
 }
 
 uint16_t uiColorHeader() {
-  return gfx->color565(10, 18, 38);
+  return uiColorInk();
 }
 
 uint16_t uiColorPanel() {
-  return gfx->color565(20, 31, 56);
+  return uiColorSoil();
 }
 
 uint16_t uiColorUserBubble() {
-  // These are preblended with the dark chat background to simulate a softer,
-  // translucent surface on a display without alpha blending.
-  return gfx->color565(28, 66, 112);
+  return uiColorSoil();
 }
 
 uint16_t uiColorReplyBubble() {
-  return gfx->color565(19, 89, 84);
+  return gfx->color565(31, 58, 20);
 }
 
 uint16_t uiColorBubbleShadow() {
-  return gfx->color565(3, 7, 18);
+  return uiColorInk();
 }
 
 uint16_t uiColorAccentBlue() {
-  return gfx->color565(79, 190, 255);
+  return uiColorWater();
 }
 
 uint16_t uiColorAccentPink() {
-  return gfx->color565(236, 125, 255);
+  return uiColorStraw();
 }
 
 uint16_t uiColorMutedText() {
-  return gfx->color565(155, 184, 214);
+  return uiColorDust();
+}
+
+// ---------------------------------------------------------------- font text
+// Barlow GFX fonts hold Latin-1 glyphs; incoming text is UTF-8.
+static uint16_t uiScreenBg = RGB565_BLACK;   // background of the screen being drawn
+static uint32_t chatViewUntilMs = 0;         // show the chat (not the clock) until then
+static bool lastRenderWasChat = false;
+static const uint32_t CHAT_VIEW_MS = 90000;
+static const int UI_MARGIN = 30;             // keeps text clear of the rounded corners
+
+String uiToLatin1(const String& text) {
+  String out = "";
+  out.reserve(text.length());
+  for (size_t i = 0; i < text.length(); i++) {
+    const uint8_t c = (uint8_t)text[i];
+    if (c < 0x80) {
+      out += (char)c;
+    } else if ((c == 0xC2 || c == 0xC3) && (i + 1) < text.length()) {
+      out += (char)(((c & 0x03) << 6) | ((uint8_t)text[++i] & 0x3F));
+    } else if (c == 0xE2 && (i + 2) < text.length() && (uint8_t)text[i + 1] == 0x80) {
+      const uint8_t k = (uint8_t)text[i + 2];
+      out += (k == 0x98 || k == 0x99) ? '\'' : (k == 0x9C || k == 0x9D) ? '"' : (k == 0xA6) ? '.' : '-';
+      i += 2;
+    } else if (c >= 0xC0) {
+      out += '?';
+      i += (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : 1;  // skip the rest of the sequence
+    }
+  }
+  return out;
+}
+
+int uiTextWidth(const GFXfont *font, const String& latin1) {
+  int width = 0;
+  for (size_t i = 0; i < latin1.length(); i++) {
+    const uint8_t c = (uint8_t)latin1[i];
+    if (c >= font->first && c <= font->last) {
+      width += font->glyph[c - font->first].xAdvance;
+    }
+  }
+  return width;
+}
+
+// Draws UTF-8 text with its baseline at y.
+void uiText(const GFXfont *font, const String& utf8, int x, int baselineY, uint16_t color) {
+  gfx->setFont(font);
+  gfx->setTextSize(1);
+  gfx->setTextWrap(false);
+  gfx->setTextColor(color);
+  gfx->setCursor(x, baselineY);
+  gfx->print(uiToLatin1(utf8));
+}
+
+void uiTextCentered(const GFXfont *font, const String& utf8, int baselineY, uint16_t color) {
+  const int width = uiTextWidth(font, uiToLatin1(utf8));
+  uiText(font, utf8, max(0, (gfx->width() - width) / 2), baselineY, color);
+}
+
+// Word wrap by pixel width. Returns the number of lines written.
+int uiWrap(const GFXfont *font, const String& utf8, int maxWidth, String lines[], int maxLines) {
+  int count = 0;
+  String current = "";
+  String text = utf8 + "\n";
+  String word = "";
+  for (size_t i = 0; i < text.length() && count < maxLines; i++) {
+    const char c = text[i];
+    if (c != ' ' && c != '\n') {
+      word += c;
+      continue;
+    }
+    const String candidate = current.length() ? current + " " + word : word;
+    if (current.length() && uiTextWidth(font, uiToLatin1(candidate)) > maxWidth) {
+      lines[count++] = current;
+      current = word;
+    } else {
+      current = candidate;
+    }
+    word = "";
+    if (c == '\n' && count < maxLines && current.length()) {
+      lines[count++] = current;
+      current = "";
+    }
+  }
+  return count;
+}
+
+// Bottom pill: the one place for hints and status messages.
+void uiPill(const String& text, uint16_t bg, uint16_t fg) {
+  const int h = 54;
+  const int y = gfx->height() - h - 22;
+  gfx->fillRoundRect(24, y, gfx->width() - 48, h, 18, bg);
+  uiTextCentered(&WatchFontSmall, text, y + 36, fg);
+}
+
+void uiStatusPill(const String& fallback) {
+  if (statusText.length() == 0) {
+    uiPill(fallback, uiColorSoil(), uiColorChalk());
+  } else if (statusColor == RGB565_RED) {
+    uiPill(statusText, uiColorOxide(), uiColorInk());
+  } else if (statusColor == RGB565_YELLOW) {
+    uiPill(statusText, uiColorStraw(), uiColorInk());
+  } else if (statusColor == RGB565_GREEN) {
+    uiPill(statusText, uiColorSoil(), uiColorField());
+  } else if (statusColor == RGB565_CYAN) {
+    uiPill(statusText, uiColorSoil(), uiColorWater());
+  } else {
+    uiPill(statusText, uiColorSoil(), uiColorChalk());
+  }
+}
+
+// Silo gauge: rounded roof, body outline and a fill level (0-100).
+void uiSilo(int x, int y, int w, int h, int level, uint16_t fill, uint16_t outline) {
+  const int stroke = max(2, w / 20);
+  const int roof = max(5, h / 9);
+  gfx->fillRoundRect(x - stroke, y - roof, w + stroke * 2, roof * 2, roof, outline);
+  gfx->fillRoundRect(x, y, w, h, stroke * 3, outline);
+  gfx->fillRoundRect(x + stroke, y + stroke, w - stroke * 2, h - stroke * 2, stroke * 2, uiScreenBg);
+  const int inner = h - stroke * 4;
+  const int filled = (inner * constrain(level, 0, 100)) / 100;
+  if (filled > 0) {
+    gfx->fillRoundRect(x + stroke * 2, y + stroke * 2 + inner - filled, w - stroke * 4, filled, stroke, fill);
+  }
+}
+
+void uiTopBar() {
+  const bool wifiOk = WiFi.status() == WL_CONNECTED;
+  if (wifiOk) {
+    gfx->fillCircle(UI_MARGIN + 6, 30, 6, uiColorField());
+    uiText(&WatchFontSmall, "Conectado", UI_MARGIN + 20, 38, uiColorChalk());
+  } else {
+    uiText(&WatchFontSmall, "Sin WiFi", UI_MARGIN, 38, uiColorOxide());
+  }
+  drawBatteryIndicator();
 }
 
 void drawChatBackdrop() {
@@ -480,79 +622,25 @@ void drawBatteryIndicator() {
     return;
   }
 
-  useDefaultTextStyle();
+  // Top-right: percentage + a mini silo filled to the charge level.
+  const uint16_t bg = (uiMode == UI_MODE_CHAT) ? uiScreenBg : uiColorInk();
+  const uint16_t fg = (bg == uiColorInk()) ? uiColorChalk() : uiColorInk();
+  const int siloW = 18;
+  const int siloH = 22;
+  const int siloX = gfx->width() - UI_MARGIN - siloW;
+  const int siloY = 18;
+  gfx->fillRect(siloX - 84, 8, 84 + siloW + 6, 40, bg);
 
-  useDefaultTextStyle();
-  const int x = (gfx->width() - BATTERY_WIDGET_WIDTH) / 2;
-  const int y = BATTERY_WIDGET_MARGIN;
-
-  const uint16_t widgetColor = gfx->color565(19, 32, 63);
-  gfx->fillRoundRect(x, y, BATTERY_WIDGET_WIDTH, BATTERY_WIDGET_HEIGHT, 12, widgetColor);
-  gfx->drawRoundRect(x, y, BATTERY_WIDGET_WIDTH, BATTERY_WIDGET_HEIGHT, 12, gfx->color565(40, 75, 120));
-
-  String batteryLabel = "--%";
-  if (batteryPercent >= 0) {
-    batteryLabel = String(batteryPercent) + "%";
-  }
+  String label = batteryPercent >= 0 ? String(batteryPercent) + "%" : String("--%");
   if (batteryCharging) {
-    batteryLabel += "+";
+    label += "+";
   }
-
-  uint16_t color = RGB565_WHITE;
-  if (batteryPercent >= 0) {
-    if (batteryPercent <= 20) {
-      color = RGB565_RED;
-    } else if (batteryPercent <= 50) {
-      color = RGB565_YELLOW;
-    } else {
-      color = RGB565_GREEN;
-    }
-  } else if (batteryUsbPresent) {
-    color = RGB565_CYAN;
-  }
-
-  const uint16_t outlineColor = gfx->color565(207, 229, 255);
-  const int iconX = x + 4;
-  const int iconY = y + 4;
-  const int iconW = 32;
-  const int iconH = 14;
-  const int capW = 4;
-  const int capH = 8;
-  const int innerPadding = 2;
-
-  gfx->drawRoundRect(iconX, iconY, iconW, iconH, 3, outlineColor);
-  gfx->fillRoundRect(iconX + iconW, iconY + ((iconH - capH) / 2), capW, capH, 2, outlineColor);
-
-  int fillLevel = 0;
-  if (batteryPercent >= 0) {
-    fillLevel = map(constrain(batteryPercent, 0, 100), 0, 100, 0, iconW - (innerPadding * 2));
-  } else if (batteryUsbPresent) {
-    fillLevel = (iconW - (innerPadding * 2)) / 3;
-  }
-
-  if (fillLevel > 0) {
-    gfx->fillRoundRect(iconX + innerPadding, iconY + innerPadding, fillLevel, iconH - (innerPadding * 2), 2, color);
-  }
-
-  if (batteryCharging) {
-    gfx->setTextSize(1);
-    gfx->setTextColor(uiColorAccentBlue());
-    gfx->setCursor(iconX + 11, iconY + 10);
-    gfx->print("+");
-  }
-
-  gfx->setTextSize(2);
-  gfx->setTextColor(color);
-
-  int16_t x1, y1;
-  uint16_t w, h;
-  gfx->getTextBounds(batteryLabel, 0, 0, &x1, &y1, &w, &h);
-
-  const int textX = iconX + iconW + capW + 8;
-  const int textY = y + 16;
-
-  gfx->setCursor(textX, textY);
-  gfx->print(batteryLabel);
+  const uint16_t level = (batteryPercent >= 0 && batteryPercent <= 20) ? uiColorOxide() : uiColorField();
+  const uint16_t savedBg = uiScreenBg;
+  uiScreenBg = bg;
+  uiText(&WatchFontSmall, label, siloX - 10 - uiTextWidth(&WatchFontSmall, label), 38, fg);
+  uiSilo(siloX, siloY, siloW, siloH, max(batteryPercent, 0), level, fg);
+  uiScreenBg = savedBg;
 }
 
 void drawCenteredLine(const String& text, int centerY, uint16_t color, int textSize) {
@@ -699,26 +787,21 @@ int splitTextIntoLines(const String& msg, String lines[], int maxLines, int maxC
 }
 
 void showMessage(const String& msg, uint16_t color, int textSize) {
-  gfx->fillScreen(RGB565_BLACK);
+  (void)textSize;  // single type scale now (Barlow title)
+  uiScreenBg = uiColorInk();
+  gfx->fillScreen(uiScreenBg);
+  const uint16_t fg = (color == RGB565_RED) ? uiColorOxide()
+                    : (color == RGB565_GREEN) ? uiColorField()
+                    : (color == RGB565_YELLOW) ? uiColorStraw()
+                    : uiColorChalk();
 
-  const int maxLines = 6;
-  String lines[maxLines];
-  const int maxCharsPerLine = (textSize >= 3) ? 12 : 18;
-  const String safeMessage = sanitizeDisplayText(msg, true);
-  const int lineCount = splitTextIntoLines(safeMessage, lines, maxLines, maxCharsPerLine);
-  const int lineHeight = 22 * textSize;
-  const int totalHeight = lineCount * lineHeight;
-  int startY = (gfx->height() - totalHeight) / 2;
-
-  if (startY < 50) {
-    startY = 50;
+  String lines[4];
+  const int count = uiWrap(&WatchFontTitle, sanitizeDisplayText(msg, true), gfx->width() - UI_MARGIN * 2, lines, 4);
+  const int lineHeight = 52;
+  const int firstBaseline = (gfx->height() - count * lineHeight) / 2 + 38;
+  for (int i = 0; i < count; i++) {
+    uiTextCentered(&WatchFontTitle, lines[i], firstBaseline + i * lineHeight, fg);
   }
-
-  for (int i = 0; i < lineCount; i++) {
-    const int y = startY + i * lineHeight;
-    drawCenteredLine(lines[i], y, color, textSize);
-  }
-
   drawBatteryIndicator();
 }
 
@@ -740,6 +823,7 @@ void addChatMessage(const String& text, bool fromUser) {
   chatHistory[chatHistoryCount].fromUser = fromUser;
   chatHistoryCount++;
   chatScrollOffset = 0;
+  chatViewUntilMs = millis() + CHAT_VIEW_MS;
   saveChatHistory();
 }
 
@@ -857,12 +941,8 @@ void clearChatHistory() {
   setStatusMessage("Historial eliminado", RGB565_GREEN);
 }
 
-int chatMaxCharsPerLine() {
-  const int characterWidth = 6 * CHAT_TEXT_SIZE;
-  const int maxBubbleWidth = (gfx->width() * 82) / 100;
-  const int contentWidth = max(1, maxBubbleWidth - (CHAT_BUBBLE_TEXT_PADDING_X * 2));
-  const int widthLimitedCharacters = max(1, contentWidth / characterWidth);
-  return min(CHAT_BUBBLE_MAX_CHARS, widthLimitedCharacters);
+int chatContentMaxWidth() {
+  return (gfx->width() * 84) / 100 - (CHAT_BUBBLE_TEXT_PADDING_X * 2);
 }
 
 int chatBubbleHeightForMessage(int messageIndex) {
@@ -871,7 +951,7 @@ int chatBubbleHeightForMessage(int messageIndex) {
   }
 
   String lines[CHAT_SPLIT_MAX_LINES];
-  const int lineCount = splitTextIntoLines(chatHistory[messageIndex].text, lines, CHAT_SPLIT_MAX_LINES, chatMaxCharsPerLine());
+  const int lineCount = uiWrap(&WatchFontText, chatHistory[messageIndex].text, chatContentMaxWidth(), lines, CHAT_SPLIT_MAX_LINES);
   if (lineCount <= 0) {
     return 0;
   }
@@ -880,16 +960,11 @@ int chatBubbleHeightForMessage(int messageIndex) {
 }
 
 int chatBubbleWidthForLines(const String lines[], int lineCount) {
-  int longestLine = 0;
+  int longest = 0;
   for (int index = 0; index < lineCount; index++) {
-    longestLine = max(longestLine, utf8VisibleLength(lines[index]));
+    longest = max(longest, uiTextWidth(&WatchFontText, uiToLatin1(lines[index])));
   }
-
-  const int contentWidth = longestLine * 6 * CHAT_TEXT_SIZE;
-  const int maxBubbleWidth = (gfx->width() * 82) / 100;
-  const int minBubbleWidth = min(150, maxBubbleWidth);
-  const int paddedWidth = contentWidth + (CHAT_BUBBLE_TEXT_PADDING_X * 2);
-  return constrain(paddedWidth, minBubbleWidth, maxBubbleWidth);
+  return max(110, longest + (CHAT_BUBBLE_TEXT_PADDING_X * 2));
 }
 
 void fillChatBubbleClipped(
@@ -975,6 +1050,7 @@ void scrollChatBy(int delta) {
     return;
   }
 
+  chatViewUntilMs = millis() + CHAT_VIEW_MS;  // a swipe opens the chat over the clock
   const int previousOffset = chatScrollOffset;
   chatScrollOffset += delta;
   clampChatScrollOffset();
@@ -998,34 +1074,7 @@ void scrollChatBy(int delta) {
 }
 
 void drawStatusBar() {
-  String status = singleLineStatus(statusText);
-  uint16_t barColor = statusColor;
-  if (status.length() == 0) {
-    const bool wifiOk = WiFi.status() == WL_CONNECTED;
-    status = currentSpainTimeText() + (wifiOk ? "  Conectado" : "  Sin WiFi");
-    barColor = wifiOk ? RGB565_GREEN : RGB565_RED;
-  }
-  const int barWidth = gfx->width() - 24;
-  const int barHeight = 30;
-  const int x = (gfx->width() - barWidth) / 2;
-  const int y = gfx->height() - barHeight - 12;
-
-  gfx->fillRoundRect(x + 2, y + 3, barWidth, barHeight, 14, uiColorBubbleShadow());
-  gfx->fillRoundRect(x, y, barWidth, barHeight, 14, uiColorPanel());
-  gfx->drawRoundRect(x, y, barWidth, barHeight, 14, gfx->color565(47, 75, 116));
-  gfx->fillRoundRect(x + 4, y + 4, 5, barHeight - 8, 2, barColor);
-
-  useUiTextStyle(barColor, uiColorPanel());
-
-  int16_t x1, y1;
-  uint16_t w, h;
-  const String displayStatus = sanitizeDisplayText(status, false);
-  gfx->getTextBounds(asciiTextForNativeFont(displayStatus), 0, 0, &x1, &y1, &w, &h);
-  const int textX = (gfx->width() - w) / 2;
-  const int textY = y + 19;
-
-  gfx->setCursor(textX, textY);
-  printUiText(displayStatus);
+  uiStatusPill("BOOT para hablar");
 }
 
 void drawReminderOverlay() {
@@ -1033,56 +1082,28 @@ void drawReminderOverlay() {
     return;
   }
 
-  const int overlayMargin = 12;
-  const int overlayWidth = gfx->width() - (overlayMargin * 2);
-  const int maxTextLines = 5;
-  const int maxCharsPerLine = 14;
-  String lines[maxTextLines];
-  const int textLineHeight = 30;
-  const int lineCount = splitTextIntoLines(reminderOverlay.text, lines, maxTextLines, maxCharsPerLine);
-  const bool hasText = lineCount > 0;
-  const bool hasSchedule = reminderOverlay.scheduledAt.length() > 0;
-  const int headerHeight = 34;
-  const int footerHeight = 36;
-  const int contentHeight = hasText ? (lineCount * textLineHeight) : 0;
-  const int overlayHeight = headerHeight + contentHeight + footerHeight + (hasSchedule ? 20 : 0) + 28;
-  const int overlayX = overlayMargin;
-  const int overlayY = (gfx->height() - overlayHeight) / 2;
-  const uint16_t panelColor = gfx->color565(16, 28, 36);
-  const uint16_t accentColor = gfx->color565(255, 210, 70);
-  const uint16_t titleColor = gfx->color565(255, 238, 170);
-  const uint16_t scheduleColor = gfx->color565(110, 220, 220);
-  const String formattedSchedule = formatReminderScheduleText(reminderOverlay.scheduledAt);
+  // Full-screen alarm in straw: big time, the text, and how to close it.
+  uiScreenBg = uiColorStraw();
+  gfx->fillScreen(uiScreenBg);
+  uiText(&WatchFontSmall, "Aviso", UI_MARGIN + 6, 84, uiColorInk());
 
-  gfx->fillRoundRect(overlayX, overlayY, overlayWidth, overlayHeight, 14, panelColor);
-  gfx->drawRoundRect(overlayX, overlayY, overlayWidth, overlayHeight, 14, accentColor);
-  gfx->fillRoundRect(overlayX + 12, overlayY + 10, overlayWidth - 24, 24, 10, gfx->color565(38, 54, 66));
-  gfx->fillCircle(overlayX + 26, overlayY + 22, 5, accentColor);
-
-  useUiTextStyle(titleColor, gfx->color565(38, 54, 66));
-  gfx->setCursor(overlayX + 40, overlayY + 26);
-  printUiText("Recordatorio");
-
-  if (hasSchedule) {
-    useUiTextStyle(scheduleColor, panelColor);
-    gfx->setCursor(overlayX + 18, overlayY + 52);
-    printUiText(singleLineStatus(formattedSchedule));
+  // scheduledAt arrives as ISO ("2026-11-28T17:00:00") or "2026-11-28 17:00".
+  const String& at = reminderOverlay.scheduledAt;
+  const int sep = max(at.indexOf('T'), at.indexOf(' '));
+  const String hhmm = (sep > 0) ? at.substring(sep + 1, sep + 6) : String("");
+  int textBaseline = 160;
+  if (hhmm.length() == 5 && hhmm[2] == ':') {
+    uiText(&WatchFontClock, hhmm, UI_MARGIN - 4, 230, uiColorInk());
+    textBaseline = 300;
   }
 
-  useUiTextStyle(RGB565_WHITE, panelColor);
-  const int firstTextY = overlayY + (hasSchedule ? 82 : 58);
-  if (hasText) {
-    for (int i = 0; i < lineCount; i++) {
-      gfx->setCursor(overlayX + 18, firstTextY + (i * textLineHeight));
-      printUiText(lines[i]);
-    }
+  String lines[3];
+  const int count = uiWrap(&WatchFontTitle, reminderOverlay.text, gfx->width() - UI_MARGIN * 2, lines, 3);
+  for (int i = 0; i < count; i++) {
+    uiText(&WatchFontTitle, lines[i], UI_MARGIN + 4, textBaseline + i * 50, uiColorInk());
   }
-
-  const int footerY = overlayY + overlayHeight - 36;
-  gfx->fillRect(overlayX + 12, footerY - 8, overlayWidth - 24, 1, gfx->color565(54, 70, 80));
-  useUiTextStyle(RGB565_GREEN, panelColor);
-  gfx->setCursor(overlayX + 18, footerY + 14);
-  printUiText("PWR cerrar");
+  uiPill("PWR para cerrar", uiColorInk(), uiColorStraw());
+  drawBatteryIndicator();
 }
 
 void updateIdleClockDisplay() {
@@ -1095,6 +1116,12 @@ void updateIdleClockDisplay() {
   const int wifiOk = WiFi.status() == WL_CONNECTED ? 1 : 0;
   if (wifiOk != lastRenderedWifiOk) {
     lastRenderedWifiOk = wifiOk;
+    renderChatScreen();
+    return;
+  }
+
+  // The chat stays up for a while after a reply, then the clock face returns.
+  if (lastRenderWasChat && millis() >= chatViewUntilMs) {
     renderChatScreen();
     return;
   }
@@ -1117,12 +1144,14 @@ void updateIdleClockDisplay() {
 void drawChatMessages() {
   const int viewportTop = CHAT_AREA_TOP;
   const int viewportBottom = gfx->height() - CHAT_AREA_BOTTOM_MARGIN;
-  const int maxCharsPerLine = chatMaxCharsPerLine();
+  const int textAscent = 29;   // WatchFontText baseline inside a CHAT_LINE_HEIGHT row
+  const int textDescent = 7;
+  const int padTop = CHAT_BUBBLE_PADDING_Y / 2;
   int cursorBottom = viewportBottom + chatScrollOffset;
 
   for (int index = chatHistoryCount - 1; index >= 0; index--) {
     String lines[CHAT_SPLIT_MAX_LINES];
-    const int lineCount = splitTextIntoLines(chatHistory[index].text, lines, CHAT_SPLIT_MAX_LINES, maxCharsPerLine);
+    const int lineCount = uiWrap(&WatchFontText, chatHistory[index].text, chatContentMaxWidth(), lines, CHAT_SPLIT_MAX_LINES);
     if (lineCount <= 0) {
       continue;
     }
@@ -1139,7 +1168,6 @@ void drawChatMessages() {
     if (bubbleBottom < viewportTop) {
       break;
     }
-
     if (bubbleY > viewportBottom) {
       cursorBottom = bubbleY - 12;
       continue;
@@ -1147,31 +1175,15 @@ void drawChatMessages() {
 
     const int visibleTop = max(bubbleY, viewportTop);
     const int visibleBottom = min(bubbleBottom, viewportBottom);
-
     const uint16_t bubbleColor = fromUser ? uiColorUserBubble() : uiColorReplyBubble();
-    // A 2 px radius avoids the visibly stepped rings that large rounded
-    // rectangles produce on this display, while keeping the bubble softened.
-    const int cornerRadius = 2;
+    // Moderate radius: large rounded rects show stepped rings on this panel.
+    fillChatBubbleClipped(bubbleX, bubbleY, bubbleWidth, bubbleBottom, visibleTop, visibleBottom, 10, bubbleColor);
 
-    fillChatBubbleClipped(
-      bubbleX,
-      bubbleY,
-      bubbleWidth,
-      bubbleBottom,
-      visibleTop,
-      visibleBottom,
-      cornerRadius,
-      bubbleColor
-    );
-    useChatTextStyle(RGB565_WHITE, bubbleColor);
-
+    const uint16_t textColor = fromUser ? uiColorDust() : uiColorChalk();
     for (int lineIndex = 0; lineIndex < lineCount; lineIndex++) {
-      const int textX = bubbleX + CHAT_BUBBLE_TEXT_PADDING_X;
-      const int textY = bubbleY + 20 + (lineIndex * CHAT_LINE_HEIGHT);
-      const int textBottom = textY + (8 * CHAT_TEXT_SIZE);
-      if (textY >= viewportTop && textBottom <= viewportBottom) {
-        gfx->setCursor(textX, textY);
-        printUiText(lines[lineIndex]);
+      const int baseline = bubbleY + padTop + textAscent + (lineIndex * CHAT_LINE_HEIGHT);
+      if (baseline - textAscent >= viewportTop && baseline + textDescent <= viewportBottom) {
+        uiText(&WatchFontText, lines[lineIndex], bubbleX + CHAT_BUBBLE_TEXT_PADDING_X, baseline, textColor);
       }
     }
 
@@ -1179,18 +1191,89 @@ void drawChatMessages() {
   }
 }
 
+void renderRecordingScreen() {
+  // Water blue, not red: listening is not an error (red is reserved for errors).
+  uiScreenBg = uiColorWater();
+  gfx->fillScreen(uiScreenBg);
+  uiTextCentered(&WatchFontTitle, "Te escucho", 230, uiColorInk());
+  uiTextCentered(&WatchFontText, "BOOT envía", 330, uiColorInk());
+  uiTextCentered(&WatchFontText, "PWR cancela", 372, uiColorInk());
+  drawBatteryIndicator();
+}
+
+void renderThinkingScreen() {
+  uiScreenBg = uiColorInk();
+  gfx->fillScreen(uiScreenBg);
+  const bool sending = statusText.startsWith("Enviando");
+  const int siloW = 110;
+  uiSilo((gfx->width() - siloW) / 2, 130, siloW, 180, sending ? 35 : 75, uiColorStraw(), uiColorChalk());
+  uiTextCentered(&WatchFontTitle, sending ? "Enviando" : "Pensando", 380, uiColorChalk());
+  drawBatteryIndicator();
+}
+
+void renderClockScreen() {
+  uiScreenBg = uiColorInk();
+  gfx->fillScreen(uiScreenBg);
+  uiTopBar();
+
+  const time_t now = time(nullptr);
+  if (now >= 1700000000) {
+    static const char *const days[] = {"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"};
+    static const char *const months[] = {"ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"};
+    struct tm t;
+    localtime_r(&now, &t);
+    char hhmm[6];
+    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", t.tm_hour, t.tm_min);
+    uiText(&WatchFontClock, hhmm, UI_MARGIN - 6, 250, uiColorChalk());
+    uiText(&WatchFontText, String(days[t.tm_wday]) + " " + String(t.tm_mday) + " " + months[t.tm_mon], UI_MARGIN, 302, uiColorDust());
+  } else {
+    uiText(&WatchFontTitle, "Sin hora", UI_MARGIN, 220, uiColorDust());
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    uiText(&WatchFontText, "Enciende el punto de", UI_MARGIN, 360, uiColorChalk());
+    uiText(&WatchFontText, "acceso del móvil.", UI_MARGIN, 398, uiColorChalk());
+  }
+  uiStatusPill("BOOT para hablar");
+}
+
+void renderChatView() {
+  uiScreenBg = uiColorInk();
+  gfx->fillScreen(uiScreenBg);
+  drawChatMessages();
+  gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiScreenBg);
+  gfx->fillRect(0, gfx->height() - CHAT_AREA_BOTTOM_MARGIN, gfx->width(), CHAT_AREA_BOTTOM_MARGIN, uiScreenBg);
+  uiTopBar();
+  uiStatusPill("BOOT para hablar");
+  lastRenderWasChat = true;
+}
+
 void renderChatScreen() {
   if (screenLocked || uiMode != UI_MODE_CHAT) {
     return;
   }
-  gfx->fillScreen(uiColorBackground());
-  drawChatBackdrop();
-  drawChatMessages();
-  gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiColorHeader());
-  gfx->fillRect(0, gfx->height() - CHAT_AREA_BOTTOM_MARGIN, gfx->width(), CHAT_AREA_BOTTOM_MARGIN, uiColorHeader());
-  drawBatteryIndicator();
-  drawStatusBar();
-  drawReminderOverlay();
+  lastRenderWasChat = false;
+
+  if (reminderOverlay.visible) {
+    drawReminderOverlay();
+    return;
+  }
+  if (appState == STATE_RECORDING) {
+    renderRecordingScreen();
+    return;
+  }
+  // The reply plays while appState is still UPLOADING: show the chat then.
+  const bool playingReply = statusText.startsWith("Reproduciendo") || statusText.startsWith("Audio detenido");
+  if (appState == STATE_UPLOADING && !playingReply) {
+    renderThinkingScreen();
+    return;
+  }
+  const bool chatRecent = chatHistoryCount > 0 && (millis() < chatViewUntilMs || appState == STATE_UPLOADING);
+  if (chatRecent) {
+    renderChatView();
+  } else {
+    renderClockScreen();
+  }
 }
 
 void setStatusMessage(const String& text, uint16_t color) {
