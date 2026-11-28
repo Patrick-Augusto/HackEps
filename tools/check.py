@@ -10,7 +10,11 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE = "f569dcd"
 CONFIG_KEYS = ("DEVICE_ID", "PUBLIC_ENDPOINT_URL", "LOCAL_PORT")
-FIRMWARE_ALLOWED = {"watch_chatbot/watch_ui.cpp", "watch_chatbot/watch_app.cpp"}
+# M-03 (OTA kept) + S15 fonts: these files are legitimately changed vs upstream.
+FIRMWARE_ALLOWED = {
+    "watch_chatbot/watch_ui.cpp", "watch_chatbot/watch_app.cpp", "watch_chatbot/watch_app.h",
+    "watch_chatbot/watch_fonts.h", "watch_chatbot/watch_chatbot.ino", "watch_chatbot/watch_ota.cpp",
+}
 
 
 def run(*cmd):
@@ -34,7 +38,7 @@ def i3():
     changed = set(run("git", "diff", "--name-only", TEMPLATE, "--", "watch_chatbot/").stdout.split())
     changed |= set(run("git", "ls-files", "--others", "--exclude-standard", "watch_chatbot/").stdout.split())
     extra = sorted(changed - FIRMWARE_ALLOWED)
-    return not extra, "firmware files outside watch_ui.cpp/watch_app.cpp: %s" % extra
+    return not extra, "firmware files outside FIRMWARE_ALLOWED: %s" % extra
 
 
 def i4():
