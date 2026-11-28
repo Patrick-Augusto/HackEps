@@ -3,14 +3,17 @@
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
 """
-import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from datetime import datetime
 
 from flask import Flask, render_template_string, request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+import insights  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 PORT = int(os.environ.get("DASH_PORT", "8080"))
@@ -55,17 +58,29 @@ def conversations(limit=40):
 
 
 def orders():
+    return insights.pedidos_reloj(db=DB)
+
+
+def farms_view():
+    """One row per farm: Brain snapshot (lots, program) crossed with weather and watch orders. Same math as the agent."""
+    lots, prog = rows("SELECT * FROM lots"), rows("SELECT * FROM program")
     out = []
-    for t in rows("SELECT ts, user_text, reply, state_json FROM turns WHERE state_json LIKE '%\"Creados\"%' ORDER BY ts DESC"):
-        parms = (json.loads(t["state_json"] or "{}") or {}).get("ModelParms") or {}
-        creados = parms.get("Creados") or []
-        if not creados or not t["reply"] or "cread" not in t["reply"].lower():
-            continue
-        pedido = (parms.get("Pedido") or [{}])
-        out.append({"ts": t["ts"], "ids": ", ".join(str(c.get("pedido_id")) for c in creados),
-                    "kilos": sum(float(c.get("kilos_totales") or 0) for c in creados),
-                    "granja": (pedido[0] or {}).get("Granja", "-") if pedido else "-", "reply": t["reply"]})
-    return out
+    for f in rows("SELECT * FROM farms ORDER BY granja"):
+        g = f["granja"]
+        p_rows = [{"Etapa": p["etapa"], "Pienso": p["pienso"], "Prevista": p["prevista"], "Real": p["real"]}
+                  for p in prog if p["granja"] == g]
+        info = insights.lote([{"Lote": l["lote"], "Cantidad": l["cantidad"], "Estado": bool(l["activo"]),
+                               "FechaEntrada": l["fecha_entrada"]} for l in lots if l["granja"] == g], p_rows)
+        real = sum(p["Real"] or 0 for p in p_rows)
+        clima = insights.clima(f["localidad"], DB)
+        caliente = insights.calor(clima)
+        avisos = (["No vigente con consumo"] if not f["vigente"] and real else []) + \
+                 (["Consumo sin lote activo"] if real and not info else []) + \
+                 (["Calor {:.0f} °C el {}".format(caliente["tmax"], caliente["fecha"][8:] + "/" + caliente["fecha"][5:7])] if caliente else [])
+        pedidos = insights.pedidos_reloj(g, DB)
+        out.append(dict(f, info=info, clima=clima, pedido=pedidos[0] if pedidos else None, avisos=avisos))
+    peak = max([r["info"]["kg_animal"] for r in out if r["info"] and "kg_animal" in r["info"]] or [1])
+    return out, peak
 
 
 def activity(hours=24):
@@ -121,6 +136,9 @@ def index():
         ctx["slow"] = rows("SELECT * FROM turns WHERE ts >= ? ORDER BY latency_ms DESC LIMIT 5", (day,))
     elif tab == "conversaciones":
         ctx["convs"] = conversations()
+    elif tab == "granjas":
+        ctx["farms"], ctx["peak_kg"] = farms_view()
+        ctx["fecha_corta"] = insights.fecha_corta
     elif tab == "brain":
         ctx["program"] = rows("""SELECT p.*, f.nombre, f.tipo, f.vigente FROM program p LEFT JOIN farms f USING (granja)
                                  ORDER BY p.granja, CAST(COALESCE(p.etapa, p.silo) AS INT)""")
@@ -177,7 +195,7 @@ form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); bo
 </style></head><body>
 <header>
   <h1>raton4</h1>
-  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('brain','Datos Brain'),('logs','Logs')] %}
+  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('brain','Datos Brain'),('logs','Logs')] %}
     <a href="?tab={{t}}" {% if tab == t %}aria-current="page"{% endif %}>{{label}}</a>{% endfor %}</nav>
   <div class="health">Brain snapshot:
     {% if last_run %}<span class="{{ 'ok' if last_run.ok else 'bad' }}">{{ 'ok' if last_run.ok else 'falló' }}</span> {{ hhmm(last_run.ts) }}
@@ -242,6 +260,26 @@ form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); bo
     {% for o in orders %}<tr><td class="muted">{{ hhmm(o.ts) }}</td><td>{{ o.ids }}</td><td>{{ o.granja }}</td>
       <td class="num">{{ '{:,.0f}'.format(o.kilos).replace(',', '.') }}</td><td>{{ o.reply }}</td></tr>
     {% else %}<tr><td colspan="5" class="muted">Ningún pedido creado desde que el registro está activo.</td></tr>{% endfor %}</table>
+
+{% elif tab == 'granjas' %}
+  <h2>Granjas: Brain cruzado con clima y pedidos del reloj</h2>
+  <p class="legend">Días de etapa estimados con la media de consumo desde la entrada del lote (Brain no da histórico). Clima: Open-Meteo, próximos 3 días.</p>
+  <div class="scroll"><table>
+    <tr><th>Granja</th><th>Lote</th><th class="num">Animales</th><th class="num">Días</th><th>kg por animal</th>
+      <th>Etapa actual</th><th>Máx. °C</th><th>Último pedido del reloj</th><th>Avisos</th></tr>
+    {% for f in farms %}{% set i = f.info %}<tr>
+      <td>{{ f.granja }} {{ f.nombre }}<br><span class="muted">{{ f.tipo|lower }} · {{ f.localidad|capitalize }}{% if not f.vigente %} · no vigente{% endif %}</span></td>
+      {% if i %}<td>{{ i.lotes|join(', ') }}</td><td class="num">{{ i.animales }}</td><td class="num">{{ i.dias }}</td>
+      {% else %}<td class="muted" colspan="3">Sin lote activo</td>{% endif %}
+      <td>{% if i and i.kg_animal %}<svg width="90" height="10" role="img" aria-label="{{ '%.1f'|format(i.kg_animal) }} kg por animal">
+          <rect width="90" height="10" rx="3" fill="#2a2620"/><rect width="{{ 90 * i.kg_animal / peak_kg }}" height="10" rx="3" fill="#8cc63f"/></svg>
+          {{ '%.1f'|format(i.kg_animal)|replace('.', ',') }}{% elif f.tipo == 'MADRES' %}<span class="muted">sin consumo en Brain</span>{% else %}<span class="muted">-</span>{% endif %}</td>
+      <td>{% if i and i.pienso %}{{ i.etapa }} {{ i.pienso }}: {% if not i.pendiente %}completa{% if i.siguiente %}, sigue {{ i.siguiente }}{% endif %}{% else %}faltan {{ '%.0f'|format(i.pendiente) }} kg{% if i.dias_etapa %}, ~{{ i.dias_etapa }} días{% else %} <span class="muted">(varios lotes)</span>{% endif %}{% endif %}{% else %}<span class="muted">-</span>{% endif %}</td>
+      <td class="num">{% for d in f.clima %}<span class="{{ 'bad' if d.tmax >= 30 else '' }}">{{ '%.0f'|format(d.tmax) }}</span>{% if not loop.last %} / {% endif %}{% else %}<span class="muted">-</span>{% endfor %}</td>
+      <td>{% if f.pedido %}{{ f.pedido.ids }}: {{ '%.0f'|format(f.pedido.kilos) }} kg {{ f.pedido.piensos|join('+') }}<br><span class="muted">{{ fecha_corta(f.pedido.ts) }}</span>{% else %}<span class="muted">ninguno</span>{% endif %}</td>
+      <td>{% for a in f.avisos %}<span class="{{ 'bad' if 'Calor' in a or 'vigente' in a else '' }}" style="{{ '' if 'Calor' in a or 'vigente' in a else 'color:var(--straw)' }}">{{ a }}</span><br>{% else %}<span class="muted">-</span>{% endfor %}</td>
+    </tr>{% else %}<tr><td colspan="9" class="muted">Sin snapshot de Brain todavía.</td></tr>{% endfor %}
+  </table></div>
 
 {% elif tab == 'brain' %}
   <h2>Programa de pienso: prevista frente a real</h2>

@@ -16,6 +16,7 @@ from flask import g, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import app  # noqa: E402  (app.py stays untouched; we only wrap it)
+import insights  # noqa: E402
 from tools.unoq import leds  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
@@ -66,6 +67,19 @@ def timed_call_llm_json(*args, **kwargs):
 
 
 app.call_llm_json = timed_call_llm_json  # run_llm_agent looks it up on the module
+
+_pp_brain_api = app.build_pedido_pienso_brain_api
+
+
+def pp_brain_api_with_local_data():
+    """Brain helpers plus the board's SQLite data (watch orders, weather) for the hybrid info states."""
+    api = _pp_brain_api()
+    api["watch_orders"] = lambda granja=None: insights.pedidos_reloj(granja, DB)
+    api["weather"] = lambda localidad: insights.clima(localidad, DB)
+    return api
+
+
+app.build_pedido_pienso_brain_api = pp_brain_api_with_local_data
 
 
 @app.app.before_request

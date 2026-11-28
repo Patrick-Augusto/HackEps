@@ -11,6 +11,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import app  # noqa: E402
+import insights  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 EVERY_S = int(os.environ.get("COLLECT_EVERY_S", "1800"))
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS program (granja TEXT, etapa TEXT, silo TEXT, pienso T
 CREATE TABLE IF NOT EXISTS program_history (ts REAL, granja TEXT, etapa TEXT, silo TEXT, pienso TEXT, prevista REAL, real REAL);
 CREATE TABLE IF NOT EXISTS reminders (reminder_id TEXT PRIMARY KEY, text TEXT, scheduled_at TEXT, status TEXT,
                                       tone TEXT, shown_at TEXT, dismissed_at TEXT);
+CREATE TABLE IF NOT EXISTS aux_clima (localidad TEXT, fecha TEXT, tmax REAL, tmin REAL, ts REAL);
 CREATE TABLE IF NOT EXISTS collector_runs (ts REAL, ok INTEGER, seconds REAL, error TEXT);
 """
 
@@ -84,12 +86,31 @@ def store(con, now, farms, per_farm, piensos, reminders):
                         [(now, p[0], p[1], p[2], p[3], p[5], p[6]) for p in prog])
 
 
+def store_weather(con, now):
+    """Open-Meteo (free, no key) for each Brain Localidad. Not Brain, so no quiet wait; a failure keeps the old rows."""
+    filas = []
+    for localidad, (lat, lon) in insights.COORDS.items():
+        r = app.requests.get("https://api.open-meteo.com/v1/forecast", timeout=10, params={
+            "latitude": lat, "longitude": lon, "daily": "temperature_2m_max,temperature_2m_min",
+            "forecast_days": 3, "timezone": "Europe/Madrid"})
+        r.raise_for_status()
+        d = r.json()["daily"]
+        filas += [(localidad, f, tx, tn, now) for f, tx, tn in zip(d["time"], d["temperature_2m_max"], d["temperature_2m_min"])]
+    with con:
+        con.execute("DELETE FROM aux_clima")
+        con.executemany("INSERT INTO aux_clima VALUES (?,?,?,?,?)", filas)
+
+
 def run_once():
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     con = sqlite3.connect(DB, timeout=10)
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
     start = time.time()
+    try:
+        store_weather(con, start)
+    except Exception as error:
+        print("weather failed: %r" % error, flush=True)
     try:
         data = snapshot(con)  # all Brain calls first: a failure leaves the old snapshot intact
         with con:

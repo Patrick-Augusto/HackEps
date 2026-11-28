@@ -1,5 +1,7 @@
 import copy
+import math
 
+import insights
 from PedidoPienso.pp_matching import norm, resolve
 from PedidoPienso.pp_rules import (
     KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, default_pedido, flatten_lines, fmt_kg, resumen, validate_pedido,
@@ -43,6 +45,8 @@ class PedidoPiensoAgent:
         "PP_INFO_PROGRAM",
         "PP_INFO_PEDIDO",
         "PP_INFO_LIMITES",
+        "PP_INFO_LOTE",
+        "PP_INFO_HISTORIAL",
     }
     VALID_STATES = {
         "PP_WAITING_REQUEST",
@@ -54,6 +58,8 @@ class PedidoPiensoAgent:
         "PP_INFO_PROGRAM",
         "PP_INFO_PEDIDO",
         "PP_INFO_LIMITES",
+        "PP_INFO_LOTE",
+        "PP_INFO_HISTORIAL",
         "PP_EXIT",
     }
 
@@ -322,12 +328,12 @@ class PedidoPiensoAgent:
             self.set_message("Granjas:\n" + _cinco(["{} {}".format(f["Granja"], f.get("Nombre", "")) for f in farms], "\n"),
                              "Te muestro las granjas en pantalla.")
             return
+        if estado == "PP_INFO_PEDIDO" and not pedidos:
+            estado = "PP_INFO_HISTORIAL"  # "¿tengo algún pedido?" sin pedido en curso: los ya hechos
+        if estado == "PP_INFO_HISTORIAL":
+            self._info_historial(pedido.get("Granja"), en_curso=bool(pedidos))
+            return
         if estado == "PP_INFO_PEDIDO":
-            # Brain no deja consultar pedidos ya enviados: se explica y se sigue con el que está en curso.
-            if not pedidos:
-                self.set_message("No hay ningún pedido en curso. Los pedidos ya enviados no los puedo consultar.\n"
-                                 "¿Para qué granja quieres pedir?", "No hay pedido en curso. ¿Para qué granja?")
-                return
             # Completo -> resumen y "¿Confirmo?"; si no, lo capturado y la siguiente pregunta.
             self._validate_and_route(pedidos, crear=False, en_curso=True)
             return
@@ -350,6 +356,9 @@ class PedidoPiensoAgent:
         if not granja:
             self.set_message("¿De qué granja? Dime el código o el nombre.", "¿De qué granja?")
             return
+        if estado == "PP_INFO_LOTE":
+            self._info_lote(granja)
+            return
         if estado == "PP_INFO_SILOS":
             silos = self.brain_api["get_farm_silos"](granja).get("silos", [])
             self.set_message("Silos de {}: ".format(granja) + _cinco(
@@ -366,6 +375,60 @@ class PedidoPiensoAgent:
                 ["E{} {} {}/{} kg".format(r["Etapa"], r["Pienso"], fmt_kg(r["Real"]), fmt_kg(r["Prevista"]))
                  for r in rows])
         self.set_message(texto, "Te muestro el programa en pantalla.")
+
+    def _info_historial(self, granja_txt, en_curso):
+        """Pedidos ya hechos: Brain no los lista, salen del log de turnos del UNO Q (solo los del reloj)."""
+        granja = self._resolve_farm(granja_txt)
+        hechos = self.brain_api.get("watch_orders", lambda granja=None: [])(granja)
+        donde = " para la granja {}".format(granja) if granja else ""
+        siguiente = "" if en_curso else "\n¿Para qué granja quieres pedir?"
+        if not hechos:
+            self.set_message("No hay pedidos hechos desde el reloj{}.{}".format(donde, siguiente),
+                             "No hay pedidos hechos desde el reloj.")
+            return
+        filas = ["{} · {} · {} kg {} · {}".format(h["ids"], h["granja"], fmt_kg(h["kilos"]), "+".join(h["piensos"]),
+                                                  insights.fecha_corta(h["ts"])) for h in hechos]
+        self.set_message("Pedidos desde el reloj{}:\n{}{}".format(donde, _cinco(filas, "\n"), siguiente),
+                         "Tienes un pedido hecho desde el reloj. Te lo muestro." if len(hechos) == 1 else
+                         "Tienes {} pedidos hechos desde el reloj. Te los muestro.".format(len(hechos)))
+
+    def _info_lote(self, granja):
+        """Lote activo (Brain) + estimación de la etapa + clima (SQLite). Solo lectura, nunca toca el pedido."""
+        lots = self.brain_api["get_farm_lots"](granja).get("lots", [])
+        program = self.brain_api["get_farm_program"](granja).get("program") or {}
+        info = insights.lote(lots, program.get("rows"))
+        if not info:
+            self.set_message("La granja {} no tiene lote activo.".format(granja), "No tiene lote activo.")
+            return
+        madres = str(program.get("program_type")).upper() == "MADRES"
+        filas = ["Lote {} de {}: {} {}, {} días.".format(", ".join(info["lotes"]), granja, info["animales"],
+                                                         "madres" if madres else "animales", info["dias"])]
+        voz = "Lote {}: {} animales, {} días.".format(info["lotes"][0], info["animales"], info["dias"])
+        if "kg_animal" in info:
+            filas.append("Consumo {} kg: {} kg/animal.".format(fmt_kg(info["total"]),
+                                                              "{:.1f}".format(info["kg_animal"]).replace(".", ",")))
+            if not info["pendiente"]:
+                filas.append("Etapa {} ({}) completa.{}".format(
+                    info["etapa"], info["pienso"], " Siguiente: {}.".format(info["siguiente"]) if info["siguiente"] else ""))
+            elif info["dias_etapa"] is None:
+                filas.append("Etapa {} ({}): faltan {} kg. Varios lotes: sin estimación de días.".format(
+                    info["etapa"], info["pienso"], fmt_kg(math.ceil(info["pendiente"]))))
+            else:
+                filas.append("Etapa {} ({}): faltan {} kg, unos {} días (estimado).".format(
+                    info["etapa"], info["pienso"], fmt_kg(math.ceil(info["pendiente"])), info["dias_etapa"]))
+                voz += " Etapa {} en unos {} días.".format(info["etapa"], info["dias_etapa"])
+        else:
+            filas.append("Brain no da consumo de esta granja.")
+        localidad = (program.get("farm") or {}).get("Localidad")
+        dias = self.brain_api.get("weather", lambda localidad: [])(localidad) if localidad else []
+        caliente = insights.calor(dias)
+        if caliente:
+            filas.append("Calor: {:.0f} °C el {}. Puede bajar el consumo.".format(
+                caliente["tmax"], caliente["fecha"][8:10] + "/" + caliente["fecha"][5:7]))
+            voz += " Aviso de calor."
+        elif dias:
+            filas.append("{}: máx {:.0f} °C.".format(localidad.capitalize(), max(d["tmax"] for d in dias)))
+        self.set_message("\n".join(filas), voz)
 
     def _resolve_farm(self, texto):
         if not str(texto or "").strip():

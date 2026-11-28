@@ -35,7 +35,7 @@ class DashboardHistoryTest(unittest.TestCase):
         self.assertEqual((orders[0]["ids"], orders[0]["kilos"], orders[0]["granja"]), ("30, 31", 28000, "0001"))
 
         client = dashboard.dash.test_client()
-        for tab in ("resumen", "conversaciones", "pedidos", "brain"):
+        for tab in ("resumen", "conversaciones", "pedidos", "granjas", "brain"):
             self.assertEqual(client.get("/?tab=" + tab).status_code, 200, tab)
 
 
