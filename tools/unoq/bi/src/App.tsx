@@ -24,6 +24,36 @@ const dia = (iso: string, hoy: string) =>
   iso === hoy ? 'Hoy' : new Date(iso + 'T12:00').toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric' })
 const cap = (s: string) => s.charAt(0) + s.slice(1).toLowerCase()
 
+const saludo = () => {
+  const h = new Date().getHours()
+  return h < 13 ? 'Buenos días' : h < 21 ? 'Buenas tardes' : 'Buenas noches'
+}
+const lista = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} y ${xs[xs.length - 1]}`)
+
+function Resumen({ granjas, data }: { granjas: Granja[]; data: BI }) {
+  // El día contado en frases: qué se puede pedir, qué cierra antes, si hace calor y qué revisar.
+  const pedibles = granjas.filter((g) => g.puede_pedir)
+  const proxima = granjas.filter((g) => g.dias_etapa && (g.pendiente ?? 0) > 0).sort((a, b) => a.dias_etapa! - b.dias_etapa!)[0]
+  const locs = new Set(granjas.map((g) => g.localidad))
+  const calor = data.clima.filter((d) => locs.has(d.localidad) && d.tmax >= data.calor_c).sort((a, b) => b.tmax - a.tmax)[0]
+  const revisar = granjas.filter((g) => g.avisos.length)
+  const frases = [
+    pedibles.length
+      ? `Hoy puedes pedir pienso en ${pedibles.length === 1 ? 'una granja' : `${pedibles.length} granjas`}: ${lista(pedibles.map((g) => g.nombre))}.`
+      : 'Hoy ninguna granja de engorde admite un pedido completo.',
+    proxima &&
+      `La primera en cerrar etapa será ${proxima.nombre}: le faltan ${kg(proxima.pendiente)} kg de ${proxima.pienso}, más o menos hasta el ${fecha(proxima.fecha_etapa!)}.`,
+    calor
+      ? `Ojo con el calor: ${cap(calor.localidad)} llegará a ${Math.round(calor.tmax)} °C ${dia(calor.fecha, data.hoy).toLowerCase()}; los animales comerán menos.`
+      : 'No se espera calor en los próximos días.',
+    revisar.length > 0 &&
+      `${revisar.length === 1 ? 'Una granja necesita' : `${revisar.length} granjas necesitan`} un vistazo: ${lista(revisar.map((g) => `${g.nombre} (${g.avisos.join(', ').toLowerCase()})`))}.`,
+  ].filter(Boolean)
+  return (
+    <p className="mt-6 max-w-4xl font-heading text-2xl font-light leading-snug md:text-[1.75rem]">{frases.join(' ')}</p>
+  )
+}
+
 type Tipo = 'TODAS' | 'ENGORDE' | 'MADRES'
 
 // "Previsto" es la referencia (neutro); "consumido" es el dato (color).
@@ -61,13 +91,12 @@ export default function App() {
 
   return (
     <main className="mx-auto max-w-[1440px] px-4 pb-16 pt-6 md:px-8">
-      <header className="flex flex-wrap items-end justify-between gap-4 border-b pb-5">
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b pb-6">
         <div>
-          <h1 className="text-3xl font-bold leading-none md:text-4xl">Planificación de pienso</h1>
-          <p className="mt-2 text-muted-foreground">
-            {granjas.length} granjas en servicio
-            {data.actualizado ? ` · datos de Brain del ${data.actualizado}` : ' · aún sin datos de Brain'}
+          <p className="text-muted-foreground">
+            {saludo()} · {new Date(data.hoy + 'T12:00').toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' })}
           </p>
+          <h1 className="mt-1 text-4xl leading-tight md:text-5xl">Así van tus granjas</h1>
         </div>
         <Tabs value={tipo} onValueChange={(v) => setTipo(v as Tipo)}>
           <TabsList>
@@ -78,6 +107,7 @@ export default function App() {
         </Tabs>
       </header>
 
+      <Resumen granjas={granjas} data={data} />
       <Indicadores granjas={granjas} data={data} />
 
       {engorde.length > 0 && (
@@ -96,7 +126,7 @@ export default function App() {
       <section className="mt-10">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <h2 className="text-2xl font-bold">{actual?.nombre ?? 'Granja'}</h2>
+            <h2 className="text-3xl">{actual?.nombre ?? 'Granja'}</h2>
             {actual && (
               <p className="text-muted-foreground">
                 {actual.tipo === 'MADRES' ? 'Madres' : 'Engorde'} · {cap(actual.localidad)}
@@ -133,6 +163,7 @@ export default function App() {
       <Plan granjas={granjas} />
 
       <footer className="mt-10 text-sm text-muted-foreground">
+        {data.actualizado ? `Datos de Brain del ${data.actualizado}. ` : 'Aún no hay datos de Brain. '}
         Los días hasta cerrar la etapa son una estimación con el consumo medio desde la entrada del lote (Brain no da
         histórico). Clima: Open-Meteo. Pedido mínimo {kg(data.min_pedido)} kg; más de {kg(data.max_pedido)} kg se reparte en
         varios pedidos.
@@ -149,18 +180,18 @@ function Indicadores({ granjas, data }: { granjas: Granja[]; data: BI }) {
   const ids = new Set(granjas.map((g) => g.granja))
   const avisos = granjas.filter((g) => g.avisos.length).length
   const items = [
-    { v: kg(granjas.reduce((s, g) => s + g.animales, 0)), l: 'animales en lotes activos' },
+    { v: kg(granjas.reduce((s, g) => s + g.animales, 0)), l: 'animales en las granjas' },
     { v: `${t(granjas.reduce((s, g) => s + g.real, 0))} t`, l: 'pienso consumido (engorde)' },
-    { v: `${t(granjas.reduce((s, g) => s + (g.pendiente ?? 0), 0))} t`, l: 'faltan para cerrar las etapas actuales' },
-    { v: String(granjas.filter((g) => g.puede_pedir).length), l: 'granjas que admiten un pedido hoy' },
-    { v: `${t(data.pedidos.filter((p) => ids.has(p.granja)).reduce((s, p) => s + p.kilos, 0))} t`, l: 'pedido desde el reloj' },
-    { v: String(avisos), l: 'granjas con avisos', alerta: avisos > 0 },
+    { v: `${t(granjas.reduce((s, g) => s + (g.pendiente ?? 0), 0))} t`, l: 'faltan para acabar las etapas de ahora' },
+    { v: String(granjas.filter((g) => g.puede_pedir).length), l: 'granjas donde cabe un pedido hoy' },
+    { v: `${t(data.pedidos.filter((p) => ids.has(p.granja)).reduce((s, p) => s + p.kilos, 0))} t`, l: 'pedidos hablando al reloj' },
+    { v: String(avisos), l: 'granjas para revisar', alerta: avisos > 0 },
   ]
   return (
     <dl className="mt-6 grid grid-cols-2 gap-y-2 border-b pb-2 md:grid-cols-3 xl:grid-cols-6">
       {items.map((i) => (
         <div key={i.l} className="py-3 pr-4">
-          <dd className={`text-3xl font-bold leading-none ${i.alerta ? 'text-oxide' : ''}`}>{i.v}</dd>
+          <dd className={`text-3xl font-semibold leading-none ${i.alerta ? 'text-oxide' : ''}`}>{i.v}</dd>
           <dt className="mt-1 text-sm text-muted-foreground">{i.l}</dt>
         </div>
       ))}
@@ -178,7 +209,7 @@ function Calendario({ granjas, hoy, className }: { granjas: Granja[]; hoy: strin
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Cuándo se acaba cada etapa</CardTitle>
+        <CardTitle className="text-2xl">Cuándo se acaba cada etapa</CardTitle>
         <CardDescription>Días hasta consumir lo previsto de la etapa actual, al ritmo medio del lote. Hoy es {fecha(hoy)}.</CardDescription>
       </CardHeader>
       <CardContent>
@@ -191,7 +222,7 @@ function Calendario({ granjas, hoy, className }: { granjas: Granja[]; hoy: strin
               <XAxis type="number" dataKey="dias" tickLine={false} axisLine={false} unit=" d" />
               <YAxis type="category" dataKey="nombre" tickLine={false} axisLine={false} width={110} />
               <ChartTooltip cursor={false} content={<ChartTooltipContent hideIndicator />} />
-              <Bar dataKey="dias" fill="var(--color-dias)" radius={4} barSize={18}>
+              <Bar isAnimationActive={false} dataKey="dias" fill="var(--color-dias)" radius={4} barSize={18}>
                 <LabelList dataKey="etiqueta" position="right" className="fill-foreground" fontSize={13} />
               </Bar>
             </BarChart>
@@ -212,7 +243,7 @@ function PedirAhora({ granjas, min, className }: { granjas: Granja[]; min: numbe
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Qué se puede pedir hoy</CardTitle>
+        <CardTitle className="text-2xl">Qué se puede pedir hoy</CardTitle>
         <CardDescription>Pienso de la etapa actual: del mínimo por pedido a lo que admiten la etapa y los silos.</CardDescription>
       </CardHeader>
       <CardContent>
@@ -249,7 +280,7 @@ function ConsumoPorGranja({ granjas, className }: { granjas: Granja[]; className
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Consumido frente a previsto</CardTitle>
+        <CardTitle className="text-2xl">Consumido frente a previsto</CardTitle>
         <CardDescription>Todo el programa de engorde de cada granja.</CardDescription>
       </CardHeader>
       <CardContent>
@@ -260,8 +291,8 @@ function ConsumoPorGranja({ granjas, className }: { granjas: Granja[]; className
             <YAxis tickLine={false} axisLine={false} tickFormatter={ton} width={48} />
             <ChartTooltip content={<ChartTooltipContent />} />
             <ChartLegend content={<ChartLegendContent />} />
-            <Bar dataKey="prevista" fill="var(--color-prevista)" radius={[4, 4, 0, 0]} />
-            <Bar dataKey="real" fill="var(--color-real)" radius={[4, 4, 0, 0]} />
+            <Bar isAnimationActive={false} dataKey="prevista" fill="var(--color-prevista)" radius={[4, 4, 0, 0]} />
+            <Bar isAnimationActive={false} dataKey="real" fill="var(--color-real)" radius={[4, 4, 0, 0]} />
           </BarChart>
         </ChartContainer>
       </CardContent>
@@ -281,7 +312,7 @@ function Eficiencia({ granjas, className }: { granjas: Granja[]; className?: str
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Pienso por animal</CardTitle>
+        <CardTitle className="text-2xl">Pienso por animal</CardTitle>
         <CardDescription>kg consumidos por cada animal del lote activo, entre granjas de engorde.</CardDescription>
       </CardHeader>
       <CardContent>
@@ -290,7 +321,7 @@ function Eficiencia({ granjas, className }: { granjas: Granja[]; className?: str
             <XAxis type="number" hide />
             <YAxis type="category" dataKey="nombre" tickLine={false} axisLine={false} width={110} />
             <ChartTooltip cursor={false} content={<ChartTooltipContent hideIndicator />} />
-            <Bar dataKey="kg_animal" fill="var(--color-kg_animal)" radius={4} barSize={18}>
+            <Bar isAnimationActive={false} dataKey="kg_animal" fill="var(--color-kg_animal)" radius={4} barSize={18}>
               <LabelList dataKey="etiqueta" position="right" className="fill-foreground" fontSize={13} />
             </Bar>
           </BarChart>
@@ -307,7 +338,7 @@ function Programa({ data, granja, className }: { data: BI; granja?: Granja; clas
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Programa de pienso por etapa</CardTitle>
+        <CardTitle className="text-2xl">Programa de pienso por etapa</CardTitle>
         <CardDescription>Consumido frente a previsto. La tabla da el rango permitido de cada etapa.</CardDescription>
       </CardHeader>
       <CardContent>
@@ -324,8 +355,8 @@ function Programa({ data, granja, className }: { data: BI; granja?: Granja; clas
                 <YAxis tickLine={false} axisLine={false} tickFormatter={ton} width={48} />
                 <ChartTooltip content={<ChartTooltipContent />} />
                 <ChartLegend content={<ChartLegendContent />} />
-                <Bar dataKey="prevista" fill="var(--color-prevista)" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="real" fill="var(--color-real)" radius={[4, 4, 0, 0]} />
+                <Bar isAnimationActive={false} dataKey="prevista" fill="var(--color-prevista)" radius={[4, 4, 0, 0]} />
+                <Bar isAnimationActive={false} dataKey="real" fill="var(--color-real)" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ChartContainer>
             <Table className="mt-4">
@@ -376,7 +407,7 @@ function Silos({ data, granja, className }: { data: BI; granja?: Granja; classNa
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Silos</CardTitle>
+        <CardTitle className="text-2xl">Silos</CardTitle>
         <CardDescription>
           Capacidad total {kg(granja?.capacidad_silos)} kg
           {granja?.cabe != null && ` · la etapa actual admite ${kg(granja.cabe)} kg más`}
@@ -391,7 +422,7 @@ function Silos({ data, granja, className }: { data: BI; granja?: Granja; classNa
               <XAxis type="number" hide />
               <YAxis type="category" dataKey="nombre" tickLine={false} axisLine={false} width={56} />
               <ChartTooltip cursor={false} content={<ChartTooltipContent hideIndicator />} />
-              <Bar dataKey="capacidad" fill="var(--color-capacidad)" radius={4} barSize={16}>
+              <Bar isAnimationActive={false} dataKey="capacidad" fill="var(--color-capacidad)" radius={4} barSize={16}>
                 <LabelList dataKey="etiqueta" position="right" className="fill-foreground" fontSize={12} />
               </Bar>
             </BarChart>
@@ -413,7 +444,7 @@ function Calor({ data, granjas, className }: { data: BI; granjas: Granja[]; clas
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Temperatura máxima por granja</CardTitle>
+        <CardTitle className="text-2xl">Temperatura máxima por granja</CardTitle>
         <CardDescription>
           Próximos {dias.length} días. Con {data.calor_c} °C o más los animales comen menos: ajusta el pedido.
         </CardDescription>
@@ -462,7 +493,7 @@ function PedidosReloj({ data, className }: { data: BI; className?: string }) {
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle className="text-xl">Pedidos desde el reloj</CardTitle>
+        <CardTitle className="text-2xl">Pedidos desde el reloj</CardTitle>
         <CardDescription>
           {data.pedidos.length} pedidos, {kg(data.pedidos.reduce((s, p) => s + p.kilos, 0))} kg en total.
         </CardDescription>
@@ -477,7 +508,7 @@ function PedidosReloj({ data, className }: { data: BI; className?: string }) {
                 <XAxis type="number" hide />
                 <YAxis type="category" dataKey="nombre" tickLine={false} axisLine={false} width={110} />
                 <ChartTooltip cursor={false} content={<ChartTooltipContent hideIndicator />} />
-                <Bar dataKey="kilos" fill="var(--color-kilos)" radius={4} barSize={16}>
+                <Bar isAnimationActive={false} dataKey="kilos" fill="var(--color-kilos)" radius={4} barSize={16}>
                   <LabelList dataKey="etiqueta" position="right" className="fill-foreground" fontSize={12} />
                 </Bar>
               </BarChart>
@@ -507,7 +538,7 @@ function PedidosReloj({ data, className }: { data: BI; className?: string }) {
 function Plan({ granjas }: { granjas: Granja[] }) {
   return (
     <section className="mt-10">
-      <h2 className="text-2xl font-bold">Plan por granja</h2>
+      <h2 className="text-3xl">Todas las granjas, de un vistazo</h2>
       <p className="mb-3 text-muted-foreground">Lote, etapa, lo que falta, lo que se puede pedir, silos, calor y avisos, juntos.</p>
       <div className="overflow-x-auto rounded-md border bg-card">
         <Table>

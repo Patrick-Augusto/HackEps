@@ -1,16 +1,17 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource/barlow-semi-condensed/400.css";
-@import "@fontsource/barlow-semi-condensed/500.css";
-@import "@fontsource/barlow-semi-condensed/600.css";
-@import "@fontsource/barlow-semi-condensed/700.css";
+@import "@fontsource/newsreader/300.css";
+@import "@fontsource/newsreader/400.css";
+@import "@fontsource/hanken-grotesk/400.css";
+@import "@fontsource/hanken-grotesk/500.css";
+@import "@fontsource/hanken-grotesk/600.css";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-    --font-heading: var(--font-sans);
-    --font-sans: 'Barlow Semi Condensed', sans-serif;
+    --font-heading: 'Newsreader', Georgia, serif;
+    --font-sans: 'Hanken Grotesk', sans-serif;
     --color-field: var(--field);
     --color-straw: var(--straw);
     --color-oxide: var(--oxide);
@@ -54,42 +55,42 @@
     --radius-4xl: calc(var(--radius) * 2.6);
 }
 
-/* Identidad del producto (panel del UNO Q): tierra, paja y verde de campo. Claro por defecto. */
+/* Ver DESIGN.md: papel cálido, oliva (consumido) y ocre (previsto), arcilla para avisos. */
 :root {
-    --background: #f2f3f1; --foreground: #1c1e19;
-    --card: #ffffff; --card-foreground: #1c1e19;
-    --popover: #ffffff; --popover-foreground: #1c1e19;
-    --primary: #1c1e19; --primary-foreground: #f2f3f1;
-    --secondary: #e7e8e4; --secondary-foreground: #1c1e19;
-    --muted: #e7e8e4; --muted-foreground: #5d6157;
-    --accent: #e7e8e4; --accent-foreground: #1c1e19;
-    --destructive: #b33b1e;
-    --border: #d9dbd5; --input: #d9dbd5; --ring: #a86f00;
-    --field: #4d7a1a; --straw: #a86f00; --oxide: #b33b1e;
-    --chart-1: #4d7a1a;   /* real / consumido */
-    --chart-2: #b4b8ad;   /* previsto: neutro, es la referencia */
-    --chart-3: #a86f00;
-    --chart-4: #5d6157;
-    --chart-5: #b33b1e;
-    --radius: 0.375rem;
+    --background: #f6f1e7; --foreground: #2b2722;
+    --card: #fffdf9; --card-foreground: #2b2722;
+    --popover: #fffdf9; --popover-foreground: #2b2722;
+    --primary: #2b2722; --primary-foreground: #f6f1e7;
+    --secondary: #ede6d8; --secondary-foreground: #2b2722;
+    --muted: #ede6d8; --muted-foreground: #6e675c;
+    --accent: #ede6d8; --accent-foreground: #2b2722;
+    --destructive: #b5532f;
+    --border: #e3dccf; --input: #e3dccf; --ring: #c99a45;
+    --field: #4a7a2c; --straw: #c99a45; --oxide: #b5532f;
+    --chart-1: #4a7a2c;   /* consumido */
+    --chart-2: #c99a45;   /* previsto (referencia) */
+    --chart-3: #8a7f6c;
+    --chart-4: #a89c84;   /* capacidad de silos: neutro cálido */
+    --chart-5: #b5532f;
+    --radius: 1.25rem;
 }
 
 .dark {
-    --background: #14120f; --foreground: #ededE6;
-    --card: #1e1b17; --card-foreground: #ededE6;
-    --popover: #1e1b17; --popover-foreground: #ededE6;
-    --primary: #ededE6; --primary-foreground: #14120f;
-    --secondary: #2a2620; --secondary-foreground: #ededE6;
-    --muted: #2a2620; --muted-foreground: #a59d8c;
-    --accent: #2a2620; --accent-foreground: #ededE6;
-    --destructive: #e2553b;
-    --border: #3a352d; --input: #3a352d; --ring: #f2b544;
-    --field: #8cc63f; --straw: #f2b544; --oxide: #e2553b;
-    --chart-1: #8cc63f;
-    --chart-2: #5a5348;
-    --chart-3: #f2b544;
-    --chart-4: #a59d8c;
-    --chart-5: #e2553b;
+    --background: #1b1916; --foreground: #efe8dc;
+    --card: #26221d; --card-foreground: #efe8dc;
+    --popover: #26221d; --popover-foreground: #efe8dc;
+    --primary: #efe8dc; --primary-foreground: #1b1916;
+    --secondary: #322d26; --secondary-foreground: #efe8dc;
+    --muted: #322d26; --muted-foreground: #a89f90;
+    --accent: #322d26; --accent-foreground: #efe8dc;
+    --destructive: #e0805a;
+    --border: #3a342c; --input: #3a342c; --ring: #946521;
+    --field: #78a346; --straw: #c99a45; --oxide: #e0805a;
+    --chart-1: #78a346;
+    --chart-2: #946521;
+    --chart-3: #a89f90;
+    --chart-4: #6e6656;
+    --chart-5: #e0805a;
 }
 
 @layer base {
@@ -103,4 +104,9 @@
   html {
     @apply font-sans;
     }
+  h1, h2, h3, [data-slot=card-title] {
+    font-family: var(--font-heading);
+    font-weight: 400;
+    letter-spacing: -0.01em;
+  }
 }
