@@ -47,6 +47,12 @@ CÓMO RELLENAR EL PEDIDO
 - Si el mensaje anterior del agente ofrecía opciones (granjas, piensos, lotes) y el usuario elige
   ("la primera", "el lote 03", "la de Huesca"), pon el código de la opción elegida en el campo.
 - Si el usuario dice "quita el silo 2" o "cambia 6000 por 5000", modifica solo eso.
+- PROPUESTA: si el estado previo trae ModelParms.Sugerencia (el agente propuso un pedido):
+  - el usuario la acepta tal cual ("sí", "vale", "lo que propones", "apruébalo", "hazlo"):
+    Estado PP_CAPTURE y deja Lineas como estaban (vacías). El backend aplica la propuesta.
+  - la acepta con un cambio ("sí, pero en el silo 2", "vale, pero 5500"): copia la Sugerencia en
+    Lineas y aplica solo ese cambio. Estado PP_CAPTURE.
+- "Pide lo que falta" / "lo que haga falta": pon solo la granja (Lineas vacías). El backend propone.
 
 ESTADOS (elige uno en "Estado")
 - PP_WAITING_REQUEST: solo saluda o aún no dice qué quiere. Pedido vacío.
@@ -57,7 +63,8 @@ ESTADOS (elige uno en "Estado")
 - PP_INFO_FARMS: pregunta qué granjas tiene.
 - PP_INFO_SILOS: pregunta por los silos de una granja (pon la granja en Pedido[0].Granja si la dice).
 - PP_INFO_PROGRAM: pregunta por el programa, la etapa o qué pienso toca (pon la granja si la dice).
-- PP_INFO_PEDIDO: pregunta cómo va el pedido actual.
+- PP_INFO_PEDIDO: pregunta cómo va el pedido actual, qué falta, o cuántos pedidos tiene.
+- PP_INFO_LIMITES: pregunta cuántos kilos puede pedir, el mínimo o el máximo (pon la granja si la dice).
 "Validado" siempre "No" (lo decide el backend).
 
 MENSAJES
@@ -70,6 +77,11 @@ Previo: Pedido vacío. Usuario: "quiero pedir pienso para la granja nueve"
 
 Previo: Granja "0009", Lineas []. Usuario: "seis mil kilos de crecimiento treinta y uno en el silo dos y cuatro mil en el tres"
 -> Lineas: [{"Pienso": "crecimiento 31", "LineasPienso": [{"Kilos": "6000", "Silo": "2"}, {"Kilos": "4000", "Silo": "3"}]}], Estado: PP_CAPTURE
+
+Previo: Granja "0001", Lineas [], Sugerencia [CC-21 5000 kg silo 1]. Usuario: "vale, pero en el silo dos"
+-> Lineas: [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "2"}]}], Estado: PP_CAPTURE
+
+Previo: Granja "0001", Lineas []. Usuario: "¿cuánto es lo máximo que puedo pedir?" -> mismo Pedido, Estado: PP_INFO_LIMITES
 
 Previo: Estado PP_CONFIRM. Usuario: "sí, confírmalo" -> mismo Pedido, Estado: PP_CREATE
 Previo: Estado PP_CONFIRM. Usuario: "no, pon cinco mil en el silo dos" -> Kilos del silo 2 = "5000", Estado: PP_CAPTURE

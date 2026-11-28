@@ -362,5 +362,73 @@ class SplitFlowTest(unittest.TestCase):
         self.assertIn("más)", out["reply"])
 
 
+class GuidedFlowTest(unittest.TestCase):
+    """Conversa real del pedido 47 (8 turnos) rehecha: el agente propone y el usuario solo acepta."""
+
+    def test_order_47_in_three_turns(self):
+        out, _ = turn("Pide pienso para la granja 1", llm("PP_CAPTURE", pedido("0001")))
+        self.assertIn("de 5000 a 5900 kg", out["reply"])  # rango real, no "pendiente 2900" (< mínimo)
+        self.assertIn("Te propongo 5000 kg en silo 1", out["reply"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+
+        out, api = turn("Sí, en ese.", llm("PP_CAPTURE", pedido("0001", lote="03")), prev=out["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertIn("CC-21 5000 kg silo 1", out["reply"])
+        self.assertEqual(api["created"], [])  # aceptar la propuesta nunca crea
+
+        out, api = turn("Sí, sí.", llm("PP_CREATE", pedido("0001", lote="03")), prev=out["agent_state"])
+        self.assertEqual([l["kilos"] for l in api["created"][0]["lineas"]], [5000])
+        self.assertTrue(out["delete_conversation"])
+
+    def test_ask_agent_to_decide_in_first_message(self):
+        out, api = turn("Pide lo que falta para Los Almendros", llm("PP_CAPTURE", pedido("los almendros")))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertEqual(api["created"], [])
+
+    def test_plain_yes_without_offer_does_not_fill(self):
+        out, _ = turn("sí", llm("PP_CAPTURE", pedido("0001")))  # no hubo propuesta antes
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+        offer = out["agent_state"]
+        for texto in ("no", "no apruebes nada", "espera"):
+            out, _ = turn(texto, llm("PP_CAPTURE", pedido("0001")), prev=offer)
+            self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE", texto)
+
+    def test_full_stage_proposes_next_stage(self):
+        out, _ = turn("granja 9", llm("PP_CAPTURE", pedido("0009")))  # etapa 3: solo admite 2000 kg
+        self.assertIn("casi llena", out["reply"])
+        self.assertIn("CC-41", out["reply"])
+
+    def test_every_proposal_is_a_valid_order(self):
+        snap = load_snapshot()
+        for farm in snap["farms"]:
+            info = check(pedido(farm["Granja"]))["info"] or {}
+            if info.get("sugerencia"):
+                res = check([dict(pedido(farm["Granja"])[0], Lineas=info["sugerencia"])])
+                self.assertEqual(code(res), "OK", farm["Granja"])
+                self.assertLessEqual(kilos(res["pedido"]), KILOS_MAX_PEDIDO)
+
+    def test_info_pedido_uses_captured_farm(self):
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        out, _ = turn("¿Cuántos pedidos tengo?", llm("PP_INFO_PEDIDO", []), prev=capture["agent_state"])
+        self.assertIn("Pedido en curso: granja 0001, lote 03", out["reply"])
+        self.assertNotIn("¿Para qué granja?", out["reply"])
+        out, _ = turn("¿Cuántos pedidos tengo?", llm("PP_INFO_PEDIDO", []))
+        self.assertIn("no los puedo consultar", out["reply"])
+
+    def test_info_limites_gives_numbers(self):
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        out, api = turn("¿Cuál es el máximo?", llm("PP_INFO_LIMITES", []), prev=capture["agent_state"])
+        self.assertIn("Mínimo 5000 kg", out["reply"])
+        self.assertIn("CC-21 de 5000 a 5900 kg", out["reply"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")
+        self.assertEqual(api["created"], [])
+
+    def test_under_min_and_over_max_explain_range(self):
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
+        for k in (2900, 6000):
+            out, _ = turn("x", llm("PP_CAPTURE", pedido("0001", ("CC-21", [(k, 1)]))), prev=capture["agent_state"])
+            self.assertIn("puedes pedir de 5000 a 5900 kg", out["reply"], k)
+
+
 if __name__ == "__main__":
     unittest.main()
