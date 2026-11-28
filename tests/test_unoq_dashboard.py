@@ -39,10 +39,10 @@ class DashboardHistoryTest(unittest.TestCase):
             self.assertEqual(client.get("/?tab=" + tab).status_code, 200, tab)
 
 
-class GranjeroPageTest(unittest.TestCase):
-    """Farmer page on the public URL: renders from the collector's tables, never exposes turns or logs."""
+class GranjeroBITest(unittest.TestCase):
+    """Farmer BI on the public URL: the API crosses the collector's tables, never exposes turns or logs."""
 
-    def test_pages_render_from_snapshot(self):
+    def test_api_crosses_lot_program_silos(self):
         with sqlite3.connect(serve.DB) as con:
             from tools.unoq import collector
             con.executescript(collector.SCHEMA)
@@ -54,14 +54,14 @@ class GranjeroPageTest(unittest.TestCase):
                 ("0001", "2", None, "CC-21", "Prestarter", 12000, 9100, 10, 10)])
         client = serve.app.app.test_client()
         self.assertEqual(client.get("/").status_code, 302)
-        lista = client.get("/granja").get_data(as_text=True)
-        self.assertIn("Los Almendros", lista)
-        self.assertIn("Etapa 2: Faltan 2.900 kg de CC-21", lista)
-        page = client.get("/granja/0001").get_data(as_text=True)
-        self.assertIn("Esta etapa ya no admite un pedido de 5.000 kg", page)  # máx 13200 - real 9100 = 4100 < 5000
-        self.assertIn("Etapa 1 · CL-02", page)
-        self.assertNotIn("user_text", page)
-        self.assertEqual(client.get("/granja/9999").status_code, 404)
+        self.assertEqual(client.get("/granja").status_code, 302)  # the app needs the trailing slash
+        bi = client.get("/granja/api/bi").get_json()
+        g = bi["granjas"][0]
+        self.assertEqual((g["granja"], g["animales"], g["etapa"], g["pienso"], g["pendiente"]), ("0001", 1420, 2, "CC-21", 2900))
+        self.assertEqual((g["cabe"], g["puede_pedir"]), (4100, False))  # max 13200 - real 9100 = 4100 < 5000
+        self.assertEqual([(e["etapa"], e["min"], e["max"]) for e in bi["programa"]], [(1, 4500, 5500), (2, 10800, 13200)])
+        self.assertEqual(bi["silos"], [{"granja": "0001", "silo": "1", "capacidad": 10000, "piensos": []}])
+        self.assertNotIn("user_text", client.get("/granja/api/bi").get_data(as_text=True))
 
 
 if __name__ == "__main__":
