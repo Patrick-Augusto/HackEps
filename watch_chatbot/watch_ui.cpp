@@ -51,9 +51,6 @@ uint16_t uiColorMutedText() {
 // ---------------------------------------------------------------- font text
 // Barlow GFX fonts hold Latin-1 glyphs; incoming text is UTF-8.
 static uint16_t uiScreenBg = RGB565_BLACK;   // background of the screen being drawn
-static uint32_t chatViewUntilMs = 0;         // show the chat (not the clock) until then
-static bool lastRenderWasChat = false;
-static const uint32_t CHAT_VIEW_MS = 90000;
 static const int UI_MARGIN = 30;             // keeps text clear of the rounded corners
 
 String uiToLatin1(const String& text) {
@@ -170,12 +167,22 @@ void uiSilo(int x, int y, int w, int h, int level, uint16_t fill, uint16_t outli
 }
 
 void uiTopBar() {
-  const bool wifiOk = WiFi.status() == WL_CONNECTED;
-  if (wifiOk) {
-    gfx->fillCircle(UI_MARGIN + 6, 30, 6, uiColorField());
-    uiText(&WatchFontSmall, "Conectado", UI_MARGIN + 20, 38, uiColorChalk());
+  // Left: time, then the connection state. Right: battery.
+  int x = UI_MARGIN;
+  const time_t now = time(nullptr);
+  if (now >= 1700000000) {
+    struct tm t;
+    localtime_r(&now, &t);
+    char hhmm[6];
+    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", t.tm_hour, t.tm_min);
+    uiText(&WatchFontText, hhmm, x, 42, uiColorChalk());
+    x += uiTextWidth(&WatchFontText, hhmm) + 16;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    gfx->fillCircle(x + 6, 32, 6, uiColorField());
+    uiText(&WatchFontSmall, "Conectado", x + 18, 41, uiColorDust());
   } else {
-    uiText(&WatchFontSmall, "Sin WiFi", UI_MARGIN, 38, uiColorOxide());
+    uiText(&WatchFontSmall, "Sin WiFi", x, 41, uiColorOxide());
   }
   drawBatteryIndicator();
 }
@@ -823,7 +830,6 @@ void addChatMessage(const String& text, bool fromUser) {
   chatHistory[chatHistoryCount].fromUser = fromUser;
   chatHistoryCount++;
   chatScrollOffset = 0;
-  chatViewUntilMs = millis() + CHAT_VIEW_MS;
   saveChatHistory();
 }
 
@@ -1046,30 +1052,16 @@ void scrollChatHistoryPage() {
 
 void scrollChatBy(int delta) {
   if (chatHistoryCount <= 0) {
-    setStatusMessage("No hay historial", RGB565_YELLOW);
     return;
   }
 
-  chatViewUntilMs = millis() + CHAT_VIEW_MS;  // a swipe opens the chat over the clock
+  // No status text here: it used to stick in the bottom band. The scrollbar
+  // and the "lo último" hint show where you are.
   const int previousOffset = chatScrollOffset;
   chatScrollOffset += delta;
   clampChatScrollOffset();
-
-  if (chatScrollOffset == previousOffset) {
-    if (chatScrollOffset == 0) {
-      setStatusMessage("Chat actual", RGB565_GREEN);
-    } else {
-      setStatusMessage("Fin historial", RGB565_YELLOW);
-    }
-    return;
-  }
-
-  if (chatScrollOffset == 0) {
-    setStatusMessage("Chat actual", RGB565_GREEN);
-  } else if (delta > 0) {
-    setStatusMessage("Historial anterior", RGB565_CYAN);
-  } else {
-    setStatusMessage("Historial reciente", RGB565_CYAN);
+  if (chatScrollOffset != previousOffset) {
+    renderChatScreen();
   }
 }
 
@@ -1107,45 +1099,35 @@ void drawReminderOverlay() {
 }
 
 void updateIdleClockDisplay() {
-  if (screenLocked || appState != STATE_IDLE || statusText.length() > 0) {
+  if (screenLocked || uiMode != UI_MODE_CHAT || reminderOverlay.visible) {
     return;
   }
 
-  // Redraw when Wi-Fi drops or comes back so the "Conectado" label stays true.
+  // Only the top bar changes with time or Wi-Fi: repaint it, not the whole chat.
   static int lastRenderedWifiOk = -1;
   const int wifiOk = WiFi.status() == WL_CONNECTED ? 1 : 0;
-  if (wifiOk != lastRenderedWifiOk) {
-    lastRenderedWifiOk = wifiOk;
-    renderChatScreen();
-    return;
-  }
-
-  // The chat stays up for a while after a reply, then the clock face returns.
-  if (lastRenderWasChat && millis() >= chatViewUntilMs) {
-    renderChatScreen();
-    return;
-  }
-
+  int minute = -1;
   const time_t now = time(nullptr);
-  if (now < 1700000000) {
+  if (now >= 1700000000) {
+    struct tm timeInfo;
+    localtime_r(&now, &timeInfo);
+    minute = timeInfo.tm_min;
+  }
+  if (wifiOk == lastRenderedWifiOk && minute == lastRenderedClockMinute) {
     return;
   }
-
-  struct tm timeInfo;
-  localtime_r(&now, &timeInfo);
-  if (timeInfo.tm_min == lastRenderedClockMinute) {
-    return;
-  }
-
-  lastRenderedClockMinute = timeInfo.tm_min;
-  renderChatScreen();
+  lastRenderedWifiOk = wifiOk;
+  lastRenderedClockMinute = minute;
+  uiScreenBg = uiColorInk();
+  gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiScreenBg);
+  uiTopBar();
 }
 
 void drawChatMessages() {
   const int viewportTop = CHAT_AREA_TOP;
   const int viewportBottom = gfx->height() - CHAT_AREA_BOTTOM_MARGIN;
-  const int textAscent = 29;   // WatchFontText baseline inside a CHAT_LINE_HEIGHT row
-  const int textDescent = 7;
+  const int textAscent = 33;   // WatchFontText (36px, accented caps) baseline inside a row
+  const int textDescent = 8;
   const int padTop = CHAT_BUBBLE_PADDING_Y / 2;
   int cursorBottom = viewportBottom + chatScrollOffset;
 
@@ -1179,7 +1161,7 @@ void drawChatMessages() {
     // Moderate radius: large rounded rects show stepped rings on this panel.
     fillChatBubbleClipped(bubbleX, bubbleY, bubbleWidth, bubbleBottom, visibleTop, visibleBottom, 10, bubbleColor);
 
-    const uint16_t textColor = fromUser ? uiColorDust() : uiColorChalk();
+    const uint16_t textColor = uiColorChalk();
     for (int lineIndex = 0; lineIndex < lineCount; lineIndex++) {
       const int baseline = bubbleY + padTop + textAscent + (lineIndex * CHAT_LINE_HEIGHT);
       if (baseline - textAscent >= viewportTop && baseline + textDescent <= viewportBottom) {
@@ -1191,88 +1173,62 @@ void drawChatMessages() {
   }
 }
 
-void renderRecordingScreen() {
-  // Water blue, not red: listening is not an error (red is reserved for errors).
-  uiScreenBg = uiColorWater();
-  gfx->fillScreen(uiScreenBg);
-  uiTextCentered(&WatchFontTitle, "Te escucho", 230, uiColorInk());
-  uiTextCentered(&WatchFontText, "BOOT envía", 330, uiColorInk());
-  uiTextCentered(&WatchFontText, "PWR cancela", 372, uiColorInk());
-  drawBatteryIndicator();
-}
 
-void renderThinkingScreen() {
-  uiScreenBg = uiColorInk();
-  gfx->fillScreen(uiScreenBg);
-  const bool sending = statusText.startsWith("Enviando");
-  const int siloW = 110;
-  uiSilo((gfx->width() - siloW) / 2, 130, siloW, 180, sending ? 35 : 75, uiColorStraw(), uiColorChalk());
-  uiTextCentered(&WatchFontTitle, sending ? "Enviando" : "Pensando", 380, uiColorChalk());
-  drawBatteryIndicator();
-}
 
-void renderClockScreen() {
-  uiScreenBg = uiColorInk();
-  gfx->fillScreen(uiScreenBg);
-  uiTopBar();
 
-  const time_t now = time(nullptr);
-  if (now >= 1700000000) {
-    static const char *const days[] = {"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"};
-    static const char *const months[] = {"ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"};
-    struct tm t;
-    localtime_r(&now, &t);
-    char hhmm[6];
-    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", t.tm_hour, t.tm_min);
-    uiText(&WatchFontClock, hhmm, UI_MARGIN - 6, 250, uiColorChalk());
-    uiText(&WatchFontText, String(days[t.tm_wday]) + " " + String(t.tm_mday) + " " + months[t.tm_mon], UI_MARGIN, 302, uiColorDust());
-  } else {
-    uiText(&WatchFontTitle, "Sin hora", UI_MARGIN, 220, uiColorDust());
+
+
+
+
+
+void drawChatScrollbar() {
+  const int top = CHAT_AREA_TOP + 6;
+  const int track = gfx->height() - CHAT_AREA_BOTTOM_MARGIN - 6 - top;
+  const int total = totalChatContentHeight();
+  if (total <= track) {
+    return;
   }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    uiText(&WatchFontText, "Enciende el punto de", UI_MARGIN, 360, uiColorChalk());
-    uiText(&WatchFontText, "acceso del móvil.", UI_MARGIN, 398, uiColorChalk());
-  }
-  uiStatusPill("BOOT para hablar");
-}
-
-void renderChatView() {
-  uiScreenBg = uiColorInk();
-  gfx->fillScreen(uiScreenBg);
-  drawChatMessages();
-  gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiScreenBg);
-  gfx->fillRect(0, gfx->height() - CHAT_AREA_BOTTOM_MARGIN, gfx->width(), CHAT_AREA_BOTTOM_MARGIN, uiScreenBg);
-  uiTopBar();
-  uiStatusPill("BOOT para hablar");
-  lastRenderWasChat = true;
+  const int thumb = max(28, (track * track) / total);
+  const int maxOffset = total - track;
+  const int y = top + ((track - thumb) * (maxOffset - chatScrollOffset)) / maxOffset;
+  gfx->fillRoundRect(gfx->width() - 12, y, 5, thumb, 2, uiColorDust());
 }
 
 void renderChatScreen() {
   if (screenLocked || uiMode != UI_MODE_CHAT) {
     return;
   }
-  lastRenderWasChat = false;
-
   if (reminderOverlay.visible) {
     drawReminderOverlay();
     return;
   }
-  if (appState == STATE_RECORDING) {
-    renderRecordingScreen();
-    return;
-  }
-  // The reply plays while appState is still UPLOADING: show the chat then.
-  const bool playingReply = statusText.startsWith("Reproduciendo") || statusText.startsWith("Audio detenido");
-  if (appState == STATE_UPLOADING && !playingReply) {
-    renderThinkingScreen();
-    return;
-  }
-  const bool chatRecent = chatHistoryCount > 0 && (millis() < chatViewUntilMs || appState == STATE_UPLOADING);
-  if (chatRecent) {
-    renderChatView();
+
+  // One home screen: the conversation. State lives in the bottom band only.
+  uiScreenBg = uiColorInk();
+  gfx->fillScreen(uiScreenBg);
+  if (chatHistoryCount == 0) {
+    uiTextCentered(&WatchFontTitle, "Pulsa BOOT", 220, uiColorChalk());
+    uiTextCentered(&WatchFontText, "y habla", 266, uiColorChalk());
+    uiTextCentered(&WatchFontSmall, "Pide pienso o crea un aviso", 330, uiColorDust());
   } else {
-    renderClockScreen();
+    drawChatMessages();
+    gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiScreenBg);
+    gfx->fillRect(0, gfx->height() - CHAT_AREA_BOTTOM_MARGIN, gfx->width(), CHAT_AREA_BOTTOM_MARGIN, uiScreenBg);
+    drawChatScrollbar();
+  }
+  uiTopBar();
+
+  const bool playingReply = statusText.startsWith("Reproduciendo");
+  if (appState == STATE_RECORDING) {
+    uiPill("Te escucho. BOOT envía", uiColorWater(), uiColorInk());
+  } else if (appState == STATE_UPLOADING && playingReply) {
+    uiPill("Respondiendo. PWR calla", uiColorSoil(), uiColorField());
+  } else if (appState == STATE_UPLOADING) {
+    uiPill(statusText.startsWith("Enviando") ? "Enviando..." : "Pensando...", uiColorSoil(), uiColorStraw());
+  } else if (statusText.length() == 0 && chatScrollOffset > 0) {
+    uiPill("Desliza arriba: lo último", uiColorSoil(), uiColorDust());
+  } else {
+    uiStatusPill("BOOT para hablar");
   }
 }
 
