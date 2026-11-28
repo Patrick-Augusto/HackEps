@@ -32,6 +32,8 @@ CÓMO RELLENAR EL PEDIDO
 - Copia lo que dice el usuario. Si el estado previo ya tiene un código oficial (ej. "0009", "CC-31"), consérvalo.
 - Granja: el código o el nombre tal como lo dice ("9", "los olivos"). Un pedido es de UNA granja.
   Si el usuario nombra dos granjas distintas, pon dos elementos en "Pedido" (el backend lo rechazará).
+  Si el estado previo trae varios elementos en "Pedido" de la MISMA granja, es un pedido grande que el
+  backend ha dividido: consérvalos tal cual y aplica el cambio sobre ellos.
 - Pienso: código o descripción tal como lo dice ("crecimiento 31", "CC-31", "acabado").
 - Varios piensos = varios elementos en "Lineas". Un pienso repartido en varios silos = varios
   elementos en "LineasPienso" de esa línea.

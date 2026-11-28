@@ -5,9 +5,11 @@ validate_pedido(pedidos, brain_api) -> {
     "pedido": dict,          # pedido normalizado (codigos oficiales, kilos numericos en str)
     "problem": None | {"code", "campo", "text", "voice"},   # el primer problema, uno cada vez
     "info": None | {"etapa", "pienso_principal", "descripcion", "pendiente"},
+    "pedidos": [dict],       # pedido ya dividido en trozos de 5000-27000 kg (regla opcional 2); [pedido] si no
 }
 """
 import copy
+import math
 from datetime import datetime, timedelta
 
 from PedidoPienso.pp_matching import norm, resolve
@@ -96,7 +98,8 @@ def validate_pedido(pedidos, brain_api, ahora=None):
             "No puedo consultar los datos ahora ({}). Inténtalo de nuevo.".format(exc.args[0] or "error"),
             "No puedo consultar los datos ahora. Inténtalo de nuevo.",
         )
-    return {"ok": problem is None, "pedido": pedido, "problem": problem, "info": state["info"]}
+    pedidos_div = dividir_pedido(pedido) if problem is None else [pedido]
+    return {"ok": problem is None, "pedido": pedido, "problem": problem, "info": state["info"], "pedidos": pedidos_div}
 
 
 def _validate(pedidos, pedido, api, ahora, state):
@@ -337,14 +340,50 @@ def _validate(pedidos, pedido, api, ahora, state):
         return _problem("TOTAL_UNDER_MIN", "Kilos",
                         "El total es {} kg. El mínimo son 5000 kg. Añade kilos.".format(fmt_kg(total)),
                         "El pedido no llega al mínimo de cinco mil kilos.")
-    if total > KILOS_MAX_PEDIDO:
-        return _problem("TOTAL_OVER_MAX", "Kilos",
-                        "El total es {} kg. El máximo son 27000 kg. Reduce kilos.".format(fmt_kg(total)),
-                        "El pedido supera el máximo de veintisiete mil kilos.")
+    # > 27000 kg no se rechaza: validate_pedido lo divide (regla opcional 2). Capacidad y etapas ya se han
+    # comprobado sobre el total, asi que cada trozo tambien las cumple.
 
+    # Mismo pienso + silo -> una sola linea (los trozos de un pedido dividido vuelven juntos del LLM)
+    juntas = {}
+    for _, pienso, kilos, silo in plano:
+        juntas.setdefault(pienso, {})[silo] = juntas.get(pienso, {}).get(silo, 0.0) + kilos
+    pedido["Lineas"] = [{"Pienso": p, "LineasPienso": [{"Kilos": fmt_kg(k), "Silo": s} for s, k in por.items()]}
+                        for p, por in juntas.items()]
     pedido["FechaPedido"] = fecha_entrega(ahora, pedido.get("FechaPedido"))
     pedido["Observaciones"] = str(pedido.get("Observaciones") or "")
     return None
+
+
+def dividir_pedido(pedido):
+    """Divide un pedido valido de mas de 27000 kg en N pedidos de la misma granja, todos entre 5000 y 27000 kg.
+    N = ceil(total / 27000) y los kilos se reparten a partes casi iguales (>= 13500 kg cada uno)."""
+    partes = [[linea["Pienso"], float(lp["Kilos"]), lp["Silo"]]
+              for linea in pedido.get("Lineas") or [] for lp in linea.get("LineasPienso") or []]
+    total = sum(k for _, k, _ in partes)
+    n = math.ceil(total / KILOS_MAX_PEDIDO)
+    if n <= 1:
+        return [pedido]
+    base = math.floor(total / n)
+    objetivos, resto = [], total - base * n  # resto < n: como mucho +1 kg por pedido, ninguno pasa de 27000
+    for _ in range(n):
+        extra = min(1.0, resto)
+        objetivos.append(base + extra)
+        resto -= extra
+    pedidos, i = [], 0
+    for meta in objetivos:
+        lineas, falta = {}, meta
+        while falta > 1e-6 and i < len(partes):
+            pienso, kilos, silo = partes[i]
+            toma = min(kilos, falta)
+            lineas.setdefault(pienso, []).append({"Kilos": fmt_kg(toma), "Silo": silo})
+            falta -= toma
+            partes[i][1] -= toma
+            if partes[i][1] <= 1e-6:
+                i += 1
+        trozo = copy.deepcopy(pedido)
+        trozo["Lineas"] = [{"Pienso": p, "LineasPienso": lps} for p, lps in lineas.items()]
+        pedidos.append(trozo)
+    return pedidos
 
 
 def _pregunta_pienso(info):
@@ -354,14 +393,19 @@ def _pregunta_pienso(info):
         info["etapa"], info["pienso_principal"], info["descripcion"], fmt_kg(round(info["pendiente"])))
 
 
-def resumen(pedido):
-    """Resumen para la pantalla del reloj: una línea por dato, termina en lo que hay que decir."""
+def resumen(pedido, partes=None):
+    """Resumen para la pantalla del reloj: una línea por dato, termina en lo que hay que decir.
+    partes: el pedido ya dividido (validate_pedido()["pedidos"]); si son varios se dice en cuántos."""
     filas, total = ["Granja {}, lote {}".format(pedido["Granja"], pedido["LoteGranja"])], 0.0
     for linea in pedido.get("Lineas") or []:
         for lp in linea.get("LineasPienso") or []:
             filas.append("{} {} kg silo {}".format(linea["Pienso"], lp["Kilos"], lp["Silo"]))
             total += float(lp["Kilos"])
     filas.append("Total {} kg".format(fmt_kg(total)))
+    n = len(partes or [])
+    if n > 1:
+        filas.append("En {} pedidos: {} kg".format(n, " + ".join(
+            fmt_kg(sum(float(lp["Kilos"]) for l in p["Lineas"] for lp in l["LineasPienso"])) for p in partes)))
     fecha = pedido.get("FechaPedido") or ""
     if len(fecha) == 8:
         filas.append("Entrega {}/{}".format(fecha[6:8], fecha[4:6]))
@@ -369,7 +413,9 @@ def resumen(pedido):
         filas.append("Obs: {}".format(pedido["Observaciones"]))
     filas.append("¿Confirmo? Di sí o no")
     texto = "\n".join(filas)
-    voz = "Pedido de {} kilos para la granja {}. ¿Confirmo?".format(fmt_kg(total), int(pedido["Granja"]) if str(pedido["Granja"]).isdigit() else pedido["Granja"])
+    granja = int(pedido["Granja"]) if str(pedido["Granja"]).isdigit() else pedido["Granja"]
+    en = " en {} pedidos".format(n) if n > 1 else ""
+    voz = "Pedido de {} kilos{} para la granja {}. ¿Confirmo?".format(fmt_kg(total), en, granja)
     return texto, voz
 
 

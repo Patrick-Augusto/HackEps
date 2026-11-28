@@ -127,7 +127,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | REG-04 | Conversa longa (8+ mensagens corrigindo pedido) | Pedido não perde linhas antigas. | |
 | REG-05 | Coberto por teste automático (`fake_*_api(fail=...)`): helper do Brain falha → mensagem curta, estado preservado. Falha do LLM/transporte devolve 500 do `app.py` (não editável) → **fora de escopo**, não bloqueia o M3. | — | |
 | REG-06 | Mensagens na tela | Textos cabem sem cortar informação essencial; voz curta. | |
-| REG-07 | (se UI do relógio mudou) grava, envia, voz, alarma toca, PWR fecha, volume, scroll, limpar chat | Tudo igual ao original. | Parcial (28/11 16:45, serial): alarma 56 recebida na hora, tono em loop, 1º PWR cala, 2º PWR fecha (`dismiss -> 200`; 2 toques = comportamento original). Tela do alarme (palha, hora grande, texto, "PWR para cerrar") confirmada no relógio pelo Patrick. **Incidente 16:46:** loop de boot "No bootable app partitions" causado pelo rollback OTA (imagem pendente + slot 1 vazio); rollback removido, regravado por USB, 3 resets seguidos ok. Faltam: volume, cancelar gravação, scroll, limpar chat. |
+| REG-07 | (se UI do relógio mudou) grava, envia, voz, alarma toca, PWR fecha, volume, scroll, limpar chat | Tudo igual ao original. | Parcial (28/11 16:45, serial): alarma 56 recebida na hora, tono em loop, 1º PWR cala, 2º PWR fecha (`dismiss -> 200`; 2 toques = comportamento original). Tela do alarme (palha, hora grande, texto, "PWR para cerrar") confirmada no relógio pelo Patrick. **Incidente 16:46:** loop de boot "No bootable app partitions" causado pelo rollback OTA (imagem pendente + slot 1 vazio); rollback removido, regravado por USB, 3 resets seguidos ok. **PASS (28/11 16:57, build do PR #4):** rodada completa no relógio pelo Patrick: gravar, enviar, voz, alarma 57 (tocou, PWR fechou, `dismiss -> 200`), volume, scroll, limpar chat — tudo ok. |
 
 ---
 
@@ -136,6 +136,7 @@ Commit testado: `________`  Data/hora: `________`  Testador: `________`
 | Commit | ID do teste | pedido_id / reminder_id | Observação |
 |---|---|---|---|
 | 2d7d1c7 | S07 e2e (≈REM-03 com texto) | reminder 40 | Criado via `/agent` com LLM real p/ 28/11 15:17; serial do relógio: "Reminder recibido: 40", tono1 em loop, `shown -> 200`. Fuso ok; `/sounds/` intacto após partição OTA. |
+| PR #4 | REG-07 | reminder 57 | "Prueba" p/ 28/11 16:57, tono1; tocou e foi fechado com PWR (`dismiss -> 200`), já fechado no Brain. |
 
 ## 7. Template de bug
 

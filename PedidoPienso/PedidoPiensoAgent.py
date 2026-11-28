@@ -11,6 +11,12 @@ YES_WORDS = {"si", "si confirmo", "confirmo", "confirma", "vale", "adelante", "o
 NO_WORDS = {"no", "no gracias", "espera"}
 
 
+def _cinco(items, sep=", "):
+    """Pantalla pequeña: como mucho 5 elementos por mensaje (SDD S13)."""
+    extra = "{}(+{} más)".format(sep, len(items) - 5) if len(items) > 5 else ""
+    return sep.join(items[:5]) + extra
+
+
 class PedidoPiensoAgent:
     AGENT_NAME = "PedidoPienso"
     EXIT_STATES = {"PP_EXIT"}
@@ -174,6 +180,9 @@ class PedidoPiensoAgent:
         if confirmando and (texto in YES_WORDS or propuesto == "PP_CREATE"):
             # Se crea lo que el usuario vio en el resumen, no la reemision del LLM.
             self._validate_and_route(prev_pedidos, crear=True)
+            # ponytail: los ya creados solo sobreviven al reintento del "sí"; si el usuario cambia el pedido
+            # tras un fallo parcial, el nuevo pedido se crea entero (los creados quedan en Brain).
+            self.chatGPTResponse["ModelParms"]["Creados"] = list(prev.get("Creados") or [])
             return
         if confirmando and texto in NO_WORDS:
             self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
@@ -194,7 +203,7 @@ class PedidoPiensoAgent:
 
     def _validate_and_route(self, pedidos, crear):
         resultado = self.validatePedido(pedidos)
-        self.chatGPTResponse["ModelParms"]["Pedido"] = [resultado["pedido"]]
+        self.chatGPTResponse["ModelParms"]["Pedido"] = resultado["pedidos"]
         if not resultado["ok"]:
             problema = resultado["problem"]
             self._set_state("PP_CAPTURE")
@@ -203,7 +212,7 @@ class PedidoPiensoAgent:
         if crear:
             self._set_state("PP_CREATE", "Si")
             return
-        texto, voz = resumen(resultado["pedido"])
+        texto, voz = resumen(resultado["pedido"], resultado["pedidos"])
         self._set_state("PP_CONFIRM", "Si")
         self.set_message(texto, voz)
 
@@ -229,22 +238,36 @@ class PedidoPiensoAgent:
             self.set_message("El pedido no está validado. ¿Qué quieres pedir?")
             return
 
-        pedido = parms["Pedido"][0]
-        try:
-            creado = self.createPedido(pedido)
-        except Exception:
-            self._log_error("createPedido")
-            self._set_state("PP_CONFIRM", "Si")
-            self.set_message("No he podido crear el pedido. ¿Lo intento otra vez?")
-            return
-        parms["PedidoId"] = creado.get("pedido_id")
-        kilos = creado.get("kilos_totales")
-        self.set_message(
-            "Pedido {} creado: {} kg para la granja {}.".format(
-                creado.get("pedido_id"), fmt_kg(kilos) if kilos is not None else "?", pedido["Granja"]),
-            "Pedido creado.",
-        )
-        if self.should_end_conversation_after_create(creado):
+        pedidos = parms["Pedido"]
+        creados = list(parms.get("Creados") or [])  # ids ya creados en un intento anterior: nunca se repiten
+        for pedido in pedidos[len(creados):]:
+            try:
+                creado = self.createPedido(pedido)
+            except Exception:
+                self._log_error("createPedido")
+                parms["Creados"] = creados
+                self._set_state("PP_CONFIRM", "Si")
+                if creados:
+                    self.set_message("Creados: {}. Faltan {} pedidos. ¿Lo intento otra vez?".format(
+                        ", ".join(str(c["pedido_id"]) for c in creados), len(pedidos) - len(creados)),
+                        "Solo se ha creado una parte. ¿Lo intento otra vez?")
+                else:
+                    self.set_message("No he podido crear el pedido. ¿Lo intento otra vez?")
+                return
+            creados.append({"pedido_id": creado.get("pedido_id"), "kilos_totales": creado.get("kilos_totales")})
+        parms["Creados"] = creados
+        ids = [c["pedido_id"] for c in creados]
+        parms["PedidoId"] = ids[0] if len(ids) == 1 else ids
+        kilos = [c["kilos_totales"] for c in creados]
+        kilos_txt = fmt_kg(sum(kilos)) if None not in kilos else "?"
+        if len(ids) == 1:
+            self.set_message("Pedido {} creado: {} kg para la granja {}.".format(ids[0], kilos_txt, pedidos[0]["Granja"]),
+                             "Pedido creado.")
+        else:
+            self.set_message("Pedidos {} creados: {} kg para la granja {}.".format(
+                ", ".join(str(i) for i in ids), kilos_txt, pedidos[0]["Granja"]),
+                "{} pedidos creados.".format(len(ids)))
+        if self.should_end_conversation_after_create(creados):
             self.end_conversation()
 
     def validatePedido(self, pedido):
@@ -253,13 +276,14 @@ class PedidoPiensoAgent:
     def handle_info_state(self, estado):
         parms = self.chatGPTResponse["ModelParms"]
         pedidos = parms.get("Pedido") or []
-        pedido = pedidos[0] if pedidos else default_pedido()
+        pedido = copy.deepcopy(pedidos[0]) if pedidos else default_pedido()
+        pedido["Lineas"] = [l for p in pedidos for l in p.get("Lineas") or []]  # pedido dividido -> uno
         parms["Validado"] = "No"
         parms["Estado"] = "PP_CAPTURE" if pedidos else "PP_WAITING_REQUEST"
 
         if estado == "PP_INFO_FARMS":
             farms = self.brain_api["get_farms"](vigente_only=True).get("farms", [])
-            self.set_message("Granjas:\n" + "\n".join("{} {}".format(f["Granja"], f.get("Nombre", "")) for f in farms),
+            self.set_message("Granjas:\n" + _cinco(["{} {}".format(f["Granja"], f.get("Nombre", "")) for f in farms], "\n"),
                              "Te muestro las granjas en pantalla.")
             return
         if estado == "PP_INFO_PEDIDO":
@@ -276,19 +300,19 @@ class PedidoPiensoAgent:
             return
         if estado == "PP_INFO_SILOS":
             silos = self.brain_api["get_farm_silos"](granja).get("silos", [])
-            self.set_message("Silos de {}: ".format(granja) + ", ".join(
-                "{} ({} kg)".format(s["Silo"], fmt_kg(s["Capacidad"])) for s in silos),
+            self.set_message("Silos de {}: ".format(granja) + _cinco(
+                ["{} ({} kg)".format(s["Silo"], fmt_kg(s["Capacidad"])) for s in silos]),
                 "Te muestro los silos en pantalla.")
             return
         program = self.brain_api["get_farm_program"](granja).get("program") or {}
         rows = program.get("rows") or []
         if str(program.get("program_type")).upper() == "MADRES":
-            texto = "Programa {}: ".format(granja) + ", ".join(
-                "silo {} {}".format(r["Silo"], r["Pienso"]) for r in rows)
+            texto = "Programa {}: ".format(granja) + _cinco(
+                ["silo {} {}".format(r["Silo"], r["Pienso"]) for r in rows])
         else:
-            texto = "Programa {}: ".format(granja) + ", ".join(
-                "E{} {} {}/{} kg".format(r["Etapa"], r["Pienso"], fmt_kg(r["Real"]), fmt_kg(r["Prevista"]))
-                for r in rows)
+            texto = "Programa {}: ".format(granja) + _cinco(
+                ["E{} {} {}/{} kg".format(r["Etapa"], r["Pienso"], fmt_kg(r["Real"]), fmt_kg(r["Prevista"]))
+                 for r in rows])
         self.set_message(texto, "Te muestro el programa en pantalla.")
 
     def _resolve_farm(self, texto):
