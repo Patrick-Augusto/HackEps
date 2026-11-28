@@ -1,7 +1,8 @@
 import copy
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 
+import insights
 from PedidoPienso.PedidoPiensoAgent import PedidoPiensoAgent
 from PedidoPienso.pp_matching import resolve
 from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, fecha_entrega, parse_kilos, validate_pedido
@@ -439,8 +440,8 @@ class GuidedFlowTest(unittest.TestCase):
         out, _ = turn("¿Cuántos pedidos tengo?", llm("PP_INFO_PEDIDO", []), prev=capture["agent_state"])
         self.assertIn("Pedido en curso: granja 0001, lote 03", out["reply"])
         self.assertNotIn("¿Para qué granja?", out["reply"])
-        out, _ = turn("¿Cuántos pedidos tengo?", llm("PP_INFO_PEDIDO", []))
-        self.assertIn("no los puedo consultar", out["reply"])
+        out, _ = turn("¿Cuántos pedidos tengo?", llm("PP_INFO_PEDIDO", []))  # sin pedido en curso: historial
+        self.assertEqual(out["reply"], "No hay pedidos hechos desde el reloj.\n¿Para qué granja quieres pedir?")
 
     def test_info_limites_gives_numbers(self):
         capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
@@ -455,6 +456,55 @@ class GuidedFlowTest(unittest.TestCase):
         for k in (2900, 6000):
             out, _ = turn("x", llm("PP_CAPTURE", pedido("0001", ("CC-21", [(k, 1)]))), prev=capture["agent_state"])
             self.assertIn("puedes pedir de 5000 a 5900 kg", out["reply"], k)
+
+
+class InsightsTest(unittest.TestCase):
+    """Datos híbridos: lote y programa de Brain (snapshot) + clima y pedidos del reloj (SQLite, aquí fakes)."""
+
+    def test_lote_engorde_estimates_stage(self):
+        snap = load_snapshot()
+        info = insights.lote(snap["lots"]["0001"], snap["program"]["0001"]["rows"], hoy=date(2026, 11, 28))
+        self.assertEqual((info["lotes"], info["animales"], info["dias"]), (["03"], 1420, 131))
+        self.assertEqual((info["total"], round(info["kg_animal"], 1), info["etapa"], info["pienso"]),
+                         (14550, 10.2, 2, "CC-21"))
+        self.assertEqual((info["pendiente"], info["dias_etapa"]), (2900, 27))  # 2900 / (14550/131) = 26,1
+
+    def test_lote_two_lots_no_estimate_and_full_stage_names_next(self):
+        snap = load_snapshot()
+        info = insights.lote(snap["lots"]["0002"], snap["program"]["0002"]["rows"], hoy=date(2026, 11, 28))
+        self.assertEqual((info["animales"], info["etapa"], info["dias_etapa"]), (2350, 3, None))
+        info = insights.lote(snap["lots"]["0009"], snap["program"]["0009"]["rows"], hoy=date(2026, 11, 28))
+        self.assertEqual((info["etapa"], info["pendiente"], info["siguiente"]), (3, 0, "CC-41"))
+
+    def test_lote_madres_and_no_active_lot(self):
+        snap = load_snapshot()
+        info = insights.lote(snap["lots"]["0006"], snap["program"]["0006"]["rows"], hoy=date(2026, 11, 28))
+        self.assertEqual((info["animales"], "kg_animal" in info), (630, False))
+        self.assertIsNone(insights.lote(snap["lots"]["0004"], snap["program"]["0004"]["rows"]))
+
+    def test_info_lote_reply_with_heat(self):
+        api = fake_pp_api()
+        api["weather"] = lambda localidad: [{"fecha": "2026-11-29", "tmax": 33.4, "tmin": 20}] if localidad == "LLEIDA" else []
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")), api=api)
+        out, _ = turn("¿cómo va el lote?", llm("PP_INFO_LOTE", []), prev=capture["agent_state"], api=api)
+        self.assertIn("Lote 03 de 0001: 1420 animales", out["reply"])
+        self.assertIn("Etapa 2 (CC-21): faltan 2900 kg", out["reply"])
+        self.assertIn("Calor: 33 °C el 29/11", out["reply"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")  # el pedido sigue
+        self.assertEqual(api["created"], [])
+
+    def test_info_lote_without_local_data(self):
+        out, _ = turn("¿cómo va el lote de la granja seis?", llm("PP_INFO_LOTE", pedido("0006")))
+        self.assertIn("630 madres", out["reply"])
+        self.assertIn("Brain no da consumo", out["reply"])
+
+    def test_historial_lists_watch_orders(self):
+        api = fake_pp_api()
+        api["watch_orders"] = lambda granja=None: [
+            {"ts": 1795896000, "ids": "58", "granja": "0001", "kilos": 5000.0, "piensos": ["CC-21"]}]
+        out, _ = turn("¿qué pedidos he hecho?", llm("PP_INFO_HISTORIAL", []), api=api)
+        self.assertTrue(out["reply"].startswith("Pedidos desde el reloj:\n58 · 0001 · 5000 kg CC-21 · "))
+        self.assertEqual(out["voice_reply"], "Tienes un pedido hecho desde el reloj. Te lo muestro.")
 
 
 if __name__ == "__main__":

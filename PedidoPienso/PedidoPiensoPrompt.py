@@ -63,7 +63,9 @@ ESTADOS (elige uno en "Estado")
 - PP_INFO_FARMS: pregunta qué granjas tiene.
 - PP_INFO_SILOS: pregunta por los silos de una granja (pon la granja en Pedido[0].Granja si la dice).
 - PP_INFO_PROGRAM: pregunta por el programa, la etapa o qué pienso toca (pon la granja si la dice).
-- PP_INFO_PEDIDO: pregunta cómo va el pedido actual, qué falta, o cuántos pedidos tiene.
+- PP_INFO_PEDIDO: pregunta cómo va el pedido actual o qué le falta.
+- PP_INFO_HISTORIAL: pregunta por pedidos ya hechos o enviados, su historial o cuántos tiene (pon la granja si la dice).
+- PP_INFO_LOTE: pregunta por el lote, los animales, cuánto comen, cuándo acaba la etapa o el tiempo/calor (pon la granja si la dice).
 - PP_INFO_LIMITES: pregunta cuántos kilos puede pedir, el mínimo o el máximo (pon la granja si la dice).
 "Validado" siempre "No" (lo decide el backend).
 
@@ -82,6 +84,8 @@ Previo: Granja "0001", Lineas [], Sugerencia [CC-21 5000 kg silo 1]. Usuario: "v
 -> Lineas: [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "2"}]}], Estado: PP_CAPTURE
 
 Previo: Granja "0001", Lineas []. Usuario: "¿cuánto es lo máximo que puedo pedir?" -> mismo Pedido, Estado: PP_INFO_LIMITES
+Previo: Pedido vacío. Usuario: "¿qué pedidos he hecho para los almendros?" -> Granja "los almendros", Estado: PP_INFO_HISTORIAL
+Previo: Pedido vacío. Usuario: "¿cómo va el lote de la granja dos?" -> Granja "2", Estado: PP_INFO_LOTE
 
 Previo: Estado PP_CONFIRM. Usuario: "sí, confírmalo" -> mismo Pedido, Estado: PP_CREATE
 Previo: Estado PP_CONFIRM. Usuario: "no, pon cinco mil en el silo dos" -> Kilos del silo 2 = "5000", Estado: PP_CAPTURE
