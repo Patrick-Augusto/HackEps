@@ -1070,8 +1070,15 @@ void clearChatHistory() {
   setStatusMessage("Historial eliminado", RGB565_GREEN);
 }
 
-int chatContentMaxWidth() {
-  return (gfx->width() * 78) / 100 - (CHAT_BUBBLE_TEXT_PADDING_X * 2);
+// Assistant replies are full-width cards (the main content, symmetric on the
+// watch face); the user's own words are a narrower bubble on the right.
+int chatBubbleOuterWidth(bool fromUser) {
+  const int fullWidth = gfx->width() - (CHAT_BUBBLE_SIDE_MARGIN * 2);
+  return fromUser ? (fullWidth * 80) / 100 : fullWidth;
+}
+
+int chatContentMaxWidth(bool fromUser) {
+  return chatBubbleOuterWidth(fromUser) - (CHAT_BUBBLE_TEXT_PADDING_X * 2);
 }
 
 // A small "Tú" / "Asistente" label opens each run of messages from the same side.
@@ -1085,7 +1092,7 @@ int chatBubbleHeightForMessage(int messageIndex) {
   }
 
   String lines[CHAT_SPLIT_MAX_LINES];
-  const int lineCount = uiWrap(&WatchFontText, chatHistory[messageIndex].text, chatContentMaxWidth(), lines, CHAT_SPLIT_MAX_LINES);
+  const int lineCount = uiWrap(&WatchFontText, chatHistory[messageIndex].text, chatContentMaxWidth(chatHistory[messageIndex].fromUser), lines, CHAT_SPLIT_MAX_LINES);
   if (lineCount <= 0) {
     return 0;
   }
@@ -1226,16 +1233,16 @@ void drawChatMessages() {
   int cursorBottom = viewportBottom + chatScrollOffset;
 
   for (int index = chatHistoryCount - 1; index >= 0; index--) {
+    const bool fromUser = chatHistory[index].fromUser;
     String lines[CHAT_SPLIT_MAX_LINES];
-    const int lineCount = uiWrap(&WatchFontText, chatHistory[index].text, chatContentMaxWidth(), lines, CHAT_SPLIT_MAX_LINES);
+    const int lineCount = uiWrap(&WatchFontText, chatHistory[index].text, chatContentMaxWidth(fromUser), lines, CHAT_SPLIT_MAX_LINES);
     if (lineCount <= 0) {
       continue;
     }
 
-    const bool fromUser = chatHistory[index].fromUser;
     const bool labeled = chatBubbleHasLabel(index);
     const int labelHeight = labeled ? CHAT_LABEL_HEIGHT : 0;
-    const int bubbleWidth = chatBubbleWidthForLines(lines, lineCount);
+    const int bubbleWidth = fromUser ? chatBubbleWidthForLines(lines, lineCount) : chatBubbleOuterWidth(false);
     const int bubbleX = fromUser
       ? gfx->width() - CHAT_BUBBLE_SIDE_MARGIN - bubbleWidth
       : CHAT_BUBBLE_SIDE_MARGIN;
