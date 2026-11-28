@@ -171,6 +171,8 @@ class ReminderAgent:
             return
 
         if proposed in ("REM_INFO_LIST", "REM_CANCEL"):
+            # Listing/cancelling must not touch the reminder being captured; only the target id comes from the LLM.
+            parms["Reminder"] = dict(self.normalize_reminder(prev_parms.get("Reminder")), ReminderId=reminder["ReminderId"])
             return  # resolved against Brain in processResponse
 
         # SDD §5.4: the confirmed snapshot IS prevState. On "sí" we create what the user saw,

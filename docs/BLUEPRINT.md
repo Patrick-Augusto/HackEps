@@ -576,6 +576,7 @@ Gate M3 (S10) cannot be removed or reordered.
 | Date | Step | Type | Reason | Approved by |
 |---|---|---|---|---|
 | 2026-11-28 | M-01: S03.5, S13.5, S15.5 + stub in S04 | Insert | Adversarial review: false parallelism (A/B in the same file), fake fixtures ≠ real formats, OTA with no owner | pending (team) |
-| 2026-11-28 | M-02: S07/S14 | Merge? | Working tree already has optional Recordatorios parts (natural language, list, cancel) before S07 | pending (C) |
+| 2026-11-28 | M-02: S07/S14 | Merge | S07 and S14 landed together in `feat/reminders`; S14 became verification only (unit tests for cancel 0/1/2 matches and list-keeps-capture added; REM-12…15 on the watch still to run) | C |
 | 2026-11-28 | M-03: S15.5 | Insert | Working tree has OTA outside the allowed firmware scope | pending (C + team) |
+| 2026-11-28 | S01 | Deviation | The live ngrok URL in `config.py` (`PUBLIC_ENDPOINT_URL`) was committed, against "local only". Accepted: the URL is not a secret (token stays outside git); update it in `config.py` if ngrok restarts | C |
 | 2026-11-28 | S14 ⇄ S15 | Reorder | SDD §0: watch UI is tiebreaker 1, before the optionals | pending (team) |

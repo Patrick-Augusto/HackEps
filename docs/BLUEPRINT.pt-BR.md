@@ -574,6 +574,7 @@ O gate M3 (S10) não pode ser removido nem reordenado.
 | Data | Passo | Tipo | Motivo | Aprovado por |
 |---|---|---|---|---|
 | 2026-11-28 | M-01: S03.5, S13.5, S15.5 + stub no S04 | Inserir | Revisão adversarial: paralelismo falso (A/B no mesmo arquivo), fixtures falsas ≠ formatos reais, OTA sem dono | pendente (time) |
-| 2026-11-28 | M-02: S07/S14 | Fundir? | Working tree já tem partes opcionais de Recordatorios (linguagem natural, listar, cancelar) antes do S07 | pendente (C) |
+| 2026-11-28 | M-02: S07/S14 | Fundir | S07 e S14 entraram juntos em `feat/reminders`; S14 virou só verificação (testes unitários de cancelar com 0/1/2 correspondências e listar-não-altera-captura adicionados; REM-12…15 no relógio ainda por rodar) | C |
 | 2026-11-28 | M-03: S15.5 | Inserir | Working tree tem OTA fora do escopo permitido do firmware | pendente (C + time) |
+| 2026-11-28 | S01 | Desvio | A URL viva do ngrok em `config.py` (`PUBLIC_ENDPOINT_URL`) foi commitada, contra o "só local". Aceito: a URL não é segredo (o token fica fora do git); atualizar em `config.py` se o ngrok reiniciar | C |
 | 2026-11-28 | S14 ⇄ S15 | Reordenar | SDD §0: UI do relógio é desempate 1, antes dos opcionais | pendente (time) |
