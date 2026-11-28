@@ -199,13 +199,43 @@ void uiTextCentered(const GFXfont *font, const String& utf8, int baselineY, uint
 int uiWrap(const GFXfont *font, const String& utf8, int maxWidth, String lines[], int maxLines) {
   int count = 0;
   String current = "";
-  String text = utf8 + "\n";
   String word = "";
+  const String text = utf8 + "\n";
   for (size_t i = 0; i < text.length() && count < maxLines; i++) {
     const char c = text[i];
     if (c != ' ' && c != '\n') {
       word += c;
       continue;
+    }
+    // A word wider than the line (links, long codes) is split at character
+    // boundaries, never inside a UTF-8 sequence.
+    while (word.length() && uiTextWidth(font, uiToLatin1(word)) > maxWidth && count < maxLines) {
+      if (current.length()) {
+        lines[count++] = current;
+        current = "";
+        continue;
+      }
+      size_t cut = 0;
+      for (size_t j = 1; j <= word.length(); j++) {
+        if (j < word.length() && ((uint8_t)word[j] & 0xC0) == 0x80) {
+          continue;
+        }
+        if (uiTextWidth(font, uiToLatin1(word.substring(0, j))) > maxWidth) {
+          break;
+        }
+        cut = j;
+      }
+      if (cut == 0) {  // not even one character fits: take one whole character anyway
+        cut = 1;
+        while (cut < word.length() && ((uint8_t)word[cut] & 0xC0) == 0x80) {
+          cut++;
+        }
+      }
+      lines[count++] = word.substring(0, cut);
+      word.remove(0, cut);
+    }
+    if (count >= maxLines) {
+      break;
     }
     const String candidate = current.length() ? current + " " + word : word;
     if (current.length() && uiTextWidth(font, uiToLatin1(candidate)) > maxWidth) {
@@ -223,12 +253,30 @@ int uiWrap(const GFXfont *font, const String& utf8, int maxWidth, String lines[]
   return count;
 }
 
+// Single line that never leaves its box: cuts at a character boundary and adds "...".
+String uiFitText(const GFXfont *font, const String& utf8, int maxWidth) {
+  if (uiTextWidth(font, uiToLatin1(utf8)) <= maxWidth) {
+    return utf8;
+  }
+  String out = utf8;
+  while (out.length() && uiTextWidth(font, uiToLatin1(out + "...")) > maxWidth) {
+    size_t cut = out.length() - 1;
+    while (cut > 0 && ((uint8_t)out[cut] & 0xC0) == 0x80) {
+      cut--;
+    }
+    out.remove(cut);
+  }
+  return out + "...";
+}
+
 // Bottom pill: the one place for hints and status messages.
 void uiPill(const String& text, uint16_t bg, uint16_t fg) {
   const int h = 54;
   const int y = gfx->height() - h - 38;
-  uiRoundRect(40, y, gfx->width() - 80, h, 18, bg);
-  uiTextCentered(&WatchFontSmall, text, y + 36, fg, bg);
+  const int x = 40;
+  const int w = gfx->width() - 80;
+  uiRoundRect(x, y, w, h, 18, bg);
+  uiTextCentered(&WatchFontSmall, uiFitText(&WatchFontSmall, text, w - 36), y + 36, fg, bg);
 }
 
 // Firmware status strings say what broke; the band says what to do about it.
