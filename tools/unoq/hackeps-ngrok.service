@@ -1,0 +1,12 @@
+[Unit]
+Description=HackEPS ngrok tunnel to app.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/ngrok http 5050 --log=stdout
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
