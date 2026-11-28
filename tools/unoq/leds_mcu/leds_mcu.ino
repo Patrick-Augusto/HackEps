@@ -3,6 +3,7 @@
 // animations run here, so one RPC per event is enough.
 //   0 idle (beating heart)   1 thinking (watch waiting for a reply)   2 reply ok (check)
 //   3 order created (feed truck)   4 reminder created (bell)   5 error (X)   6 offline (!)
+//   7 deploy in progress: a progress bar, set with Bridge "led_progress" (0..100); 100 shows a check
 // Build + flash on the board: arduino-cli compile -u -b arduino:zephyr:unoq tools/unoq/leds_mcu
 #include <Arduino_LED_Matrix.h>
 #include <Arduino_RouterBridge.h>
@@ -11,7 +12,8 @@ const int W = 13, H = 8;
 Arduino_LED_Matrix matrix;
 uint8_t frame[W * H];
 
-volatile int requested = 0;  // written by the RPC handler, read by loop()
+volatile int requested = 0;  // written by the RPC handlers, read by loop()
+volatile int progress = 0;   // deploy bar, 0..100
 int mode = 0, base = 0;      // base: what transient modes fall back to (idle or offline)
 unsigned long modeStart = 0;
 
@@ -79,6 +81,12 @@ int ledMode(int m) {
   return m;
 }
 
+int ledProgress(int p) {
+  progress = p < 0 ? 0 : p > 100 ? 100 : p;
+  requested = 7;
+  return progress;
+}
+
 void clearFrame() { memset(frame, 0, sizeof(frame)); }
 
 void px(int x, int y, uint8_t v) {
@@ -126,11 +134,27 @@ void drawBell(unsigned long t) {
   }
 }
 
+void drawDeploy(unsigned long t) {
+  // Frame on rows 1 and 6, bar on rows 2..5. The filled part is bright, the rest dim, and the
+  // leading column pulses so the bar looks alive between steps. At 100 % it becomes a check.
+  int p = progress;
+  if (p >= 100) { sprite(CHECK, H, 0, 0, 7); return; }
+  int filled = (p * W + 50) / 100;
+  for (int x = 0; x < W; x++) { px(x, 1, 1); px(x, 6, 1); }
+  for (int y = 2; y <= 5; y++)
+    for (int x = 0; x < W; x++)
+      px(x, y, x < filled ? 6 : 0);
+  uint8_t pulse = (t / 250) % 2 ? 7 : 2;
+  int edge = filled < W ? filled : W - 1;
+  for (int y = 2; y <= 5; y++) px(edge, y, pulse);
+}
+
 void setup() {
   matrix.begin();
   matrix.setGrayscaleBits(3);  // pixel values 0..7
   Bridge.begin();
   Bridge.provide("led_mode", ledMode);
+  Bridge.provide("led_progress", ledProgress);
 }
 
 void loop() {
@@ -150,6 +174,7 @@ void loop() {
     case 4: drawBell(t); break;
     case 5: if ((t / 250) % 2 == 0) sprite(CROSS, H, 0, 0, 7); break;
     case 6: sprite(BANG, H, 0, 0, (t / 600) % 2 ? 7 : 2); break;
+    case 7: drawDeploy(t); break;
     default: drawIdle(now); break;
   }
   // transient modes return to idle/offline by themselves
