@@ -18,3 +18,9 @@ compile_stderr_bg.txt
 *.old
 Thumbs.db
 .DS_Store
+
+# OTA password for the watch firmware (repo is public)
+watch_chatbot/ota_secret.h
+
+# Local virtualenv
+.venv/

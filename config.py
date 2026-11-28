@@ -10,11 +10,11 @@ BRAIN_TOKEN = "hackeps-brain-token-2026"
 
 # Identificador del reloj asignado a este grupo
 # NECESARIO MODIFICAR
-DEVICE_ID = "ratonX"
+DEVICE_ID = "raton4"
 
 # Puerto local donde correra Flask
 # MODIFICAR SOLO EN CASO DE QUE EL PUERTO 5000 ESTE OCUPADO EN LA MAQUINA DONDE CORRE VUESTRO CÓDIGO LOCAL
-LOCAL_PORT = 5000
+LOCAL_PORT = 5050
 
 # URL publica del agente del grupo (la de ngrok terminando en /agent)
 # Cuando cambie ngrok, vuelve a ejecutar /register para actualizar Usuarios.EndpointUrl en brain.

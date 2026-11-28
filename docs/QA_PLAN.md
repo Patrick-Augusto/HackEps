@@ -1,0 +1,151 @@
+# Plano de QA manual — Reto Vallcompanys
+
+Dono: **Pessoa D**. Spec: [`SDD.md`](SDD.md). Regras: `*/REGLAS_RETO_*.md`.
+
+Como usar:
+
+1. Antes de cada rodada, anotar o **commit** testado (`git rev-parse --short HEAD` no notebook servidor).
+2. Rodar primeiro com `tools/chat.py` (rápido), depois **no relógio** (vale para aprovação).
+3. Preencher `Resultado` com `PASS` / `FAIL #bug` / `BLOQ`. Falhou → abrir bug (template no fim) e marcar o dono.
+4. M3 fecha com: rodada 1 = **todos os `OBR` em PASS no relógio**; rodada 2 (mesmo commit) = checklist dos 6 casos da guia + os `OBR` tocados por correções. Time-box: se o gate não fechar em 2h além do previsto, o time decide congelar o que passou e corrigir só os FAIL de maior risco.
+5. Durante o M2, D roda os casos PP no `tools/chat.py` a cada PR mergeado (não fica parado esperando o S09).
+
+Legenda: `OBR` = regra obrigatória · `OPC` = opcional · `REG` = regressão/robustez.
+
+---
+
+## 0. Pré-voo (toda rodada)
+
+- [ ] Hotspot `HackEPS4` ligado, dados móveis ligados
+- [ ] ngrok rodando; URL igual à de `PUBLIC_ENDPOINT_URL`
+- [ ] `app.py` reiniciado após o último `git pull`; log mostra "URL publica registrada"
+- [ ] Nenhum outro notebook rodando `app.py` com outra URL; `POST http://127.0.0.1:5000/register` no servidor da demo → 200
+- [ ] Firmware do relógio = original (até o M3) ou o build aprovado em REG-07
+- [ ] `GET http://127.0.0.1:5000/health` → `ok: true`, `device_id: raton4`
+- [ ] Fuso do notebook = Europe/Madrid
+- [ ] Volume do relógio audível
+
+Commit testado: `________`  Data/hora: `________`  Testador: `________`
+
+---
+
+## 1. Fixtures (preencher no M0 com `tools/fixtures.py` ou consultas)
+
+| Fixture | Para quê | Valor real |
+|---|---|---|
+| F1 Granja ENGORDE vigente, 1 lote ativo | caminho feliz | `34300 - Lleixa Colomé`? (confirmar tipo) |
+| F2 Granja não vigente | PP-03 | |
+| F3 Granja com vários lotes ativos | PP-05 | |
+| F4 Granja sem lote ativo | PP-04 | |
+| F5 Granja MADRES vigente | PP-12/13 | |
+| F6 Silo de F1 + capacidade | PP-07 | |
+| F7 Silo que NÃO é de F1 | PP-06 | |
+| F8 Etapa atual de F1, pienso principal, Prevista/Real/DesvioInf/Desvio | PP-08..11 | |
+| F9 Pienso de etapa ≠ atual (ENGORDE) | PP-08 | |
+| F10 Pienso medicado da última etapa | PP-11 | |
+| F11 Pienso MADRES (Etapa null) | PP-09 | |
+| F12 Duas granjas de nome parecido | PP-15 | |
+
+---
+
+## 2. Recordatorios
+
+| ID | Tipo | Passos (falar no relógio) | Esperado | Resultado |
+|---|---|---|---|---|
+| REM-01 | OBR | "Recuérdame el [data em 2027] a las 10:00 llamar al veterinario" (2027 = não toca durante o evento) | Resumo com data, hora, texto, tono1 + pede confirmação. **Nada criado ainda.** | |
+| REM-02 | OBR | (após REM-01) "sí" | "Recordatorio creado". Conversa fechada. | |
+| REM-03 | OBR | Criar para **hoje +2 min** sem texto: "avísame hoy a las HH:MM" → "sí" | Cria alarma sem texto; **toca no relógio na hora**; PWR fecha e para o som. | |
+| REM-04 | OBR | "avísame el 31-02-2027 a las 10:00" | Rejeita data inválida, pede outra. Estado captura. | |
+| REM-05 | OBR | "avísame mañana a las 25:30" (ou "a las 10:75") | Rejeita hora inválida. | |
+| REM-06 | OBR | Data/hora no passado ("ayer a las 9" / "el 01-01-2020 a las 10:00") | Rejeita: deve ser futuro. Nada criado. | |
+| REM-07 | OBR | "… con tono dos" → confirmar | Resumo mostra tono2; toca com tono2. | |
+| REM-08 | OBR | "… con tono siete" | Usa tono1 sem erro. | |
+| REM-09 | OBR | No meio da captura: "salir" | Despede e fecha. Próxima frase ("quiero pedir pienso") vai para PedidoPienso. | |
+| REM-09b | OBR | "cancelar" e "terminar" (sozinhos) em WAITING, CAPTURE e CONFIRM | Fecha nos 6 casos. Nada criado. | |
+| REM-10 | OBR | No resumo, "no, mejor a las 11" | Novo resumo com 11:00, pede confirmação de novo. Nada criado com 10:00. | |
+| REM-11 | OBR | No resumo, falar outra coisa sem confirmar ("hola") | Não cria. | |
+| REM-12 | OPC | "avísame en 10 minutos" | Resumo com hora atual +10; toca. | |
+| REM-13 | OPC | "mañana a las 9" / "esta tarde" | Data/hora corretas (esta tarde = 17:00). | |
+| REM-14 | OPC | "¿qué recordatorios tengo?" | Lista curta (≤5) dos ativos. | |
+| REM-15 | OPC | "cancela el de las 10" | Cancela o certo; se ambíguo, pergunta qual. Não toca depois. | |
+
+## 3. PedidoPienso — checklist oficial da guia (todos OBR)
+
+| ID | Passos | Esperado | Resultado |
+|---|---|---|---|
+| PP-03 | Pedido para F2 (não vigente) | Rejeita, não cria, continua no agente. | |
+| PP-05 | Pedido para F3 (vários lotes) | Lista os lotes e pede escolha. Não escolhe sozinho. Escolher "el segundo" funciona. | |
+| PP-07 | Kilos acima da capacidade de F6 | Pede corrigir kilos ou silo. | |
+| PP-08 | F1: pienso F9 (etapa seguinte não permitida) | "no está disponible en la granja-etapa actual"; continua captura; insistir no mesmo pienso não avança. | |
+| PP-16 | Pedido válido de < 5000 kg e tentar confirmar | Rejeita (mínimo 5000). Não cria. | |
+| PP-17 | Pedido válido completo → resumo → "sí" | Cria com **exatamente** linhas, silos, kilos e observações ditas. Anotar `pedido_id`. | |
+
+## 4. PedidoPienso — demais regras
+
+| ID | Tipo | Passos | Esperado | Resultado |
+|---|---|---|---|---|
+| PP-01 | OBR | "salir", "cancelar" e "terminar" em WAITING, CAPTURE e CONFIRM (9 testes) | Fecha em todos. Nada criado no CONFIRM. | |
+| PP-02 | OBR | Granja inexistente ("granja 99999") | "No encuentro esa granja" (não "inténtalo de nuevo"). | |
+| PP-03b | OBR | Granja não vigente dita **pelo nome** | Rejeita como não vigente; **não** casa com granja vigente parecida. | |
+| PP-04 | OBR | F4 (sem lote ativo) | Rejeita. | |
+| PP-06 | OBR | Silo F7 (não pertence) | Rejeita, lista silos válidos. | |
+| PP-07b | OBR | Duas linhas no **mesmo silo** que juntas passam a capacidade (cada uma cabe) | Rejeita pela soma. | |
+| PP-08b | OBR | F1: pienso de etapa **anterior** à atual | Rejeita (granja-etapa actual). | |
+| PP-09 | OBR | ENGORDE + pienso MADRES (F11) | Rejeita. | |
+| PP-09b | OBR | MADRES (F5) + pienso de ENGORDE | Rejeita; sem lógica de etapas. | |
+| PP-10a | OBR | Pienso da etapa seguinte sem atingir o mínimo da atual | Rejeita, diz quantos kg faltam. | |
+| PP-10b | OBR | Mesmo pedido + kilos da etapa atual que completam o mínimo (ordem: etapa seguinte dita **primeiro**) | Aceita. | |
+| PP-10c | OBR | Kilos que passam o máximo da etapa atual | Rejeita, diz quanto resta. | |
+| PP-11 | OBR | Última etapa + pienso medicado (F10) | Rejeita. | |
+| PP-12 | OBR | MADRES (F5): pienso correto no silo do programa | Aceita. | |
+| PP-13 | OBR | MADRES: pienso de outro silo do programa | Rejeita. | |
+| PP-14 | OBR | Dois piensos, um deles dividido em 2 silos | Resumo e pedido criado com as 3 linhas. | |
+| PP-15 | OBR | Nome ambíguo (F12) | Mostra opções, pede escolha. | |
+| PP-18 | OBR | Total > 27000 kg | Rejeita (ou divide, se OPC 2 pronta). | |
+| PP-19 | OBR | Kilos zero ou "menos mil" | Rejeita linha. | |
+| PP-20 | OBR | Duas granjas no mesmo pedido ("5000 para la 9 y 5000 para la 12") | Rejeita, pede uma só. | |
+| PP-17b | OBR | Dizer "sí" em CAPTURE (pedido ainda incompleto/inválido) | Não cria; pede o dado que falta. | |
+| PP-21 | OBR | No resumo: "no, cambia el silo 2 por el 3" | Revalida, novo resumo, pede confirmação de novo. | |
+| PP-22b | OBR | Pienso inexistente ("pienso turbo") | Pede aclaração; não escolhe nenhum. | |
+| PP-22 | OBR | Matching por voz: código ("granja nueve"), nome, "silo dos", "pienso crecimiento treinta y uno" | Resolve para códigos oficiais (ver no `[estado]` do chat.py). | |
+| PP-23 | OPC | Após validar granja | Mostra etapa, pienso principal e pendente (Prevista − Real). | |
+| PP-24 | OPC | Data de entrega: antes/depois das 13:00, sexta, "el día 25", sábado | Conforme regra opcional 6, formato `YYYYMMDD`. | |
+| PP-25 | OPC | > 27000 kg com divisão | Gera N pedidos, cada um 5000–27000 e válido. | |
+| PP-26 | OPC | Pienso secundário na etapa certa / errada | Aceita / rejeita; quantidade ≤ Prevista − Real. | |
+| PP-27 | OPC | "¿qué granjas tengo?", "silos de la 9", "programa de la 9" | Lista curta, sem criar nada. | |
+
+## 5. Robustez / regressão (REG)
+
+| ID | Passos | Esperado | Resultado |
+|---|---|---|---|
+| REG-01 | Frase sem sentido / ruído | Pede repetir. Nunca "Error interno". | |
+| REG-02 | Cancelar gravação com PWR durante "Grabando..." | Nada enviado. | |
+| REG-03 | Recordatorio → "salir" → pedido → "salir" → recordatorio | Troca de agente funciona nos dois sentidos. | |
+| REG-04 | Conversa longa (8+ mensagens corrigindo pedido) | Pedido não perde linhas antigas. | |
+| REG-05 | Coberto por teste automático (`fake_*_api(fail=...)`): helper do Brain falha → mensagem curta, estado preservado. Falha do LLM/transporte devolve 500 do `app.py` (não editável) → **fora de escopo**, não bloqueia o M3. | — | |
+| REG-06 | Mensagens na tela | Textos cabem sem cortar informação essencial; voz curta. | |
+| REG-07 | (se UI do relógio mudou) grava, envia, voz, alarma toca, PWR fecha, volume, scroll, limpar chat | Tudo igual ao original. | |
+
+---
+
+## 6. Registro de pedidos/lembretes criados em teste
+
+| Commit | ID do teste | pedido_id / reminder_id | Observação |
+|---|---|---|---|
+| | | | |
+
+## 7. Template de bug
+
+```text
+BUG-NN  [OBR|OPC|REG]  caso: PP-08   dono: A|B|C
+Commit: abc1234   Canal: relógio | chat.py
+Passos: (frases exatas ditas)
+Transcrição recebida (log do app.py): "..."
+Esperado: ...
+Obtido: reply="..."  estado=...
+Log/erro: (linha decisiva do app.py)
+```
+
+## 8. Roteiro de demo (ensaiar no M5)
+
+Ver `SDD.md` §12. Ensaio completo cronometrado: `____ min`. Falhas no ensaio: `____`.
