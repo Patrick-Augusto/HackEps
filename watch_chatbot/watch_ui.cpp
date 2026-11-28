@@ -51,7 +51,10 @@ uint16_t uiColorMutedText() {
 // ---------------------------------------------------------------- font text
 // Barlow GFX fonts hold Latin-1 glyphs; incoming text is UTF-8.
 static uint16_t uiScreenBg = RGB565_BLACK;   // background of the screen being drawn
-static const int UI_MARGIN = 44;             // keeps text clear of the rounded corners
+static const int UI_MARGIN = 44;
+static const int CHAT_LABEL_HEIGHT = 26;   // "Tú" / "Asistente" row inside a bubble
+void uiStatusPill(const String& fallback);
+void uiNextStepPill();             // keeps text clear of the rounded corners
 
 String uiToLatin1(const String& text) {
   String out = "";
@@ -228,20 +231,49 @@ void uiPill(const String& text, uint16_t bg, uint16_t fg) {
   uiTextCentered(&WatchFontSmall, text, y + 36, fg, bg);
 }
 
+// Firmware status strings say what broke; the band says what to do about it.
+String uiFriendlyStatus(const String& s) {
+  if (s.startsWith("Audio corto")) return "Muy corto: habla más tiempo";
+  if (s.startsWith("Error SD")) return "Fallo de tarjeta: reinicia";
+  if (s.startsWith("Sin respuesta")) return "Sin respuesta: BOOT y repite";
+  if (s.indexOf("BOOT reintenta") >= 0) return "No se envió: BOOT y repite";
+  if (s.startsWith("Grabacion cancelada")) return "Grabación cancelada";
+  if (s.startsWith("PWR cierra")) return "PWR cierra el aviso";
+  return s;
+}
+
 void uiStatusPill(const String& fallback) {
-  if (statusText.length() == 0) {
+  const String text = uiFriendlyStatus(statusText);
+  if (text.length() == 0) {
     uiPill(fallback, uiColorSoil(), uiColorChalk());
   } else if (statusColor == RGB565_RED) {
-    uiPill(statusText, uiColorOxide(), uiColorInk());
+    uiPill(text, uiColorOxide(), uiColorInk());
   } else if (statusColor == RGB565_YELLOW) {
-    uiPill(statusText, uiColorStraw(), uiColorInk());
+    uiPill(text, uiColorStraw(), uiColorInk());
   } else if (statusColor == RGB565_GREEN) {
-    uiPill(statusText, uiColorSoil(), uiColorField());
+    uiPill(text, uiColorSoil(), uiColorField());
   } else if (statusColor == RGB565_CYAN) {
-    uiPill(statusText, uiColorSoil(), uiColorWater());
+    uiPill(text, uiColorSoil(), uiColorWater());
   } else {
-    uiPill(statusText, uiColorSoil(), uiColorChalk());
+    uiPill(text, uiColorSoil(), uiColorChalk());
   }
+}
+
+// Idle band: tell the user what the assistant is waiting for.
+void uiNextStepPill() {
+  if (chatHistoryCount > 0 && !chatHistory[chatHistoryCount - 1].fromUser) {
+    String last = chatHistory[chatHistoryCount - 1].text;
+    last.trim();
+    if (last.indexOf("sí o no") >= 0 || last.indexOf("¿Lo creo?") >= 0 || last.indexOf("¿Confirmo?") >= 0) {
+      uiPill("Responde: sí o no", uiColorStraw(), uiColorInk());
+      return;
+    }
+    if (last.endsWith("?")) {
+      uiPill("BOOT y responde", uiColorSoil(), uiColorStraw());
+      return;
+    }
+  }
+  uiPill("BOOT para hablar", uiColorSoil(), uiColorChalk());
 }
 
 // Silo gauge: rounded roof, body outline and a fill level (0-100).
@@ -1042,6 +1074,11 @@ int chatContentMaxWidth() {
   return (gfx->width() * 78) / 100 - (CHAT_BUBBLE_TEXT_PADDING_X * 2);
 }
 
+// A small "Tú" / "Asistente" label opens each run of messages from the same side.
+bool chatBubbleHasLabel(int messageIndex) {
+  return messageIndex == 0 || chatHistory[messageIndex - 1].fromUser != chatHistory[messageIndex].fromUser;
+}
+
 int chatBubbleHeightForMessage(int messageIndex) {
   if (messageIndex < 0 || messageIndex >= chatHistoryCount) {
     return 0;
@@ -1053,7 +1090,7 @@ int chatBubbleHeightForMessage(int messageIndex) {
     return 0;
   }
 
-  return (lineCount * CHAT_LINE_HEIGHT) + CHAT_BUBBLE_PADDING_Y;
+  return (lineCount * CHAT_LINE_HEIGHT) + CHAT_BUBBLE_PADDING_Y + (chatBubbleHasLabel(messageIndex) ? CHAT_LABEL_HEIGHT : 0);
 }
 
 int chatBubbleWidthForLines(const String lines[], int lineCount) {
@@ -1195,12 +1232,14 @@ void drawChatMessages() {
       continue;
     }
 
-    const int bubbleWidth = chatBubbleWidthForLines(lines, lineCount);
     const bool fromUser = chatHistory[index].fromUser;
+    const bool labeled = chatBubbleHasLabel(index);
+    const int labelHeight = labeled ? CHAT_LABEL_HEIGHT : 0;
+    const int bubbleWidth = chatBubbleWidthForLines(lines, lineCount);
     const int bubbleX = fromUser
       ? gfx->width() - CHAT_BUBBLE_SIDE_MARGIN - bubbleWidth
       : CHAT_BUBBLE_SIDE_MARGIN;
-    const int bubbleHeight = (lineCount * CHAT_LINE_HEIGHT) + CHAT_BUBBLE_PADDING_Y;
+    const int bubbleHeight = (lineCount * CHAT_LINE_HEIGHT) + CHAT_BUBBLE_PADDING_Y + labelHeight;
     const int bubbleY = cursorBottom - bubbleHeight;
     const int bubbleBottom = cursorBottom;
 
@@ -1208,25 +1247,31 @@ void drawChatMessages() {
       break;
     }
     if (bubbleY > viewportBottom) {
-      cursorBottom = bubbleY - 12;
+      cursorBottom = bubbleY - 14;
       continue;
     }
 
     const int visibleTop = max(bubbleY, viewportTop);
     const int visibleBottom = min(bubbleBottom, viewportBottom);
     const uint16_t bubbleColor = fromUser ? uiColorUserBubble() : uiColorReplyBubble();
-    // Moderate radius: large rounded rects show stepped rings on this panel.
-    fillChatBubbleClipped(bubbleX, bubbleY, bubbleWidth, bubbleBottom, visibleTop, visibleBottom, 10, bubbleColor);
+    fillChatBubbleClipped(bubbleX, bubbleY, bubbleWidth, bubbleBottom, visibleTop, visibleBottom, 12, bubbleColor);
 
-    const uint16_t textColor = uiColorChalk();
+    const int textX = bubbleX + CHAT_BUBBLE_TEXT_PADDING_X;
+    if (labeled) {
+      const int labelBaseline = bubbleY + padTop + 20;
+      if (labelBaseline - 20 >= viewportTop && labelBaseline + 6 <= viewportBottom) {
+        uiText(&WatchFontSmall, fromUser ? "Tú" : "Asistente", textX, labelBaseline,
+               fromUser ? uiColorDust() : uiColorField(), bubbleColor);
+      }
+    }
     for (int lineIndex = 0; lineIndex < lineCount; lineIndex++) {
-      const int baseline = bubbleY + padTop + textAscent + (lineIndex * CHAT_LINE_HEIGHT);
+      const int baseline = bubbleY + padTop + labelHeight + textAscent + (lineIndex * CHAT_LINE_HEIGHT);
       if (baseline - textAscent >= viewportTop && baseline + textDescent <= viewportBottom) {
-        uiText(&WatchFontText, lines[lineIndex], bubbleX + CHAT_BUBBLE_TEXT_PADDING_X, baseline, textColor, bubbleColor);
+        uiText(&WatchFontText, lines[lineIndex], textX, baseline, uiColorChalk(), bubbleColor);
       }
     }
 
-    cursorBottom = bubbleY - 12;
+    cursorBottom = bubbleY - 14;
   }
 }
 
@@ -1264,9 +1309,12 @@ void renderChatScreen() {
   uiScreenBg = uiColorInk();
   gfx->fillScreen(uiScreenBg);
   if (chatHistoryCount == 0) {
-    uiTextCentered(&WatchFontTitle, "Pulsa BOOT", 220, uiColorChalk(), uiScreenBg);
-    uiTextCentered(&WatchFontText, "y habla", 266, uiColorChalk(), uiScreenBg);
-    uiTextCentered(&WatchFontSmall, "Pide pienso o crea un aviso", 330, uiColorDust(), uiScreenBg);
+    uiTextCentered(&WatchFontTitle, "Pulsa BOOT", 150, uiColorChalk(), uiScreenBg);
+    uiTextCentered(&WatchFontText, "y habla", 194, uiColorChalk(), uiScreenBg);
+    uiTextCentered(&WatchFontSmall, "Prueba a decir:", 252, uiColorDust(), uiScreenBg);
+    uiTextCentered(&WatchFontSmall, "\"Pide pienso para la granja 1\"", 290, uiColorStraw(), uiScreenBg);
+    uiTextCentered(&WatchFontSmall, "\"Avísame en 10 minutos\"", 324, uiColorStraw(), uiScreenBg);
+    uiTextCentered(&WatchFontSmall, "BOOT + PWR borra el chat", 384, uiColorDust(), uiScreenBg);
   } else {
     drawChatMessages();
     gfx->fillRect(0, 0, gfx->width(), CHAT_AREA_TOP, uiScreenBg);
@@ -1284,6 +1332,8 @@ void renderChatScreen() {
     uiPill(statusText.startsWith("Enviando") ? "Enviando..." : "Pensando...", uiColorSoil(), uiColorStraw());
   } else if (statusText.length() == 0 && chatScrollOffset > 0) {
     uiPill("Desliza arriba: lo último", uiColorSoil(), uiColorDust());
+  } else if (statusText.length() == 0) {
+    uiNextStepPill();
   } else {
     uiStatusPill("BOOT para hablar");
   }

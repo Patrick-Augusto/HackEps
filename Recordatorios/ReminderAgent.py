@@ -137,8 +137,10 @@ class ReminderAgent:
         return text in EXIT_WORDS or text.startswith("salir")
 
     def summary(self, reminder, moment):
+        """One fact per line for the watch screen, ending in what to say."""
         what = f'"{reminder["Texto"]}"' if reminder["Texto"] else "Alarma sin texto"
-        return f"{what} el {format_when(moment)} ({reminder['Tono']}). ¿Lo creo?"
+        tone = "Tono " + reminder["Tono"].replace("tono", "")
+        return f"{what}\n{moment.strftime('%d/%m/%Y')}, {moment.strftime('%H:%M')}\n{tone}\n¿Lo creo? Di sí o no"
 
     # ---------------------------------------------------------------- contract
 

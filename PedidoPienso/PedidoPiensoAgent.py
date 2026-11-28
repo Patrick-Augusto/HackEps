@@ -259,13 +259,13 @@ class PedidoPiensoAgent:
 
         if estado == "PP_INFO_FARMS":
             farms = self.brain_api["get_farms"](vigente_only=True).get("farms", [])
-            self.set_message("Granjas: " + "; ".join("{} {}".format(f["Granja"], f.get("Nombre", "")) for f in farms),
+            self.set_message("Granjas:\n" + "\n".join("{} {}".format(f["Granja"], f.get("Nombre", "")) for f in farms),
                              "Te muestro las granjas en pantalla.")
             return
         if estado == "PP_INFO_PEDIDO":
             if pedido.get("Lineas") and pedido.get("LoteGranja"):
                 texto, _ = resumen(pedido)
-                self.set_message(texto.replace(" ¿Confirmo?", ""), "Te muestro el pedido en pantalla.")
+                self.set_message(texto.rsplit("\n", 1)[0], "Te muestro el pedido en pantalla.")
             else:
                 self.set_message("Aún no hay pedido completo. ¿Para qué granja?", "Aún no hay pedido completo.")
             return

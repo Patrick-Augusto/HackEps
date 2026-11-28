@@ -81,7 +81,7 @@ def _problem(code, campo, text, voice=None):
 
 
 def _choice(campo, pregunta, opciones, voice):
-    return _problem("CHOICE", campo, "{} {}".format(pregunta, "; ".join(opciones)), voice)
+    return _problem("CHOICE", campo, "{}\n{}".format(pregunta, "\n".join(opciones)), voice)
 
 
 def validate_pedido(pedidos, brain_api, ahora=None):
@@ -355,19 +355,20 @@ def _pregunta_pienso(info):
 
 
 def resumen(pedido):
-    """Texto corto para la pantalla del reloj."""
-    partes, total = [], 0.0
+    """Resumen para la pantalla del reloj: una línea por dato, termina en lo que hay que decir."""
+    filas, total = ["Granja {}, lote {}".format(pedido["Granja"], pedido["LoteGranja"])], 0.0
     for linea in pedido.get("Lineas") or []:
-        trozos = []
         for lp in linea.get("LineasPienso") or []:
-            trozos.append("{} kg silo {}".format(lp["Kilos"], lp["Silo"]))
+            filas.append("{} {} kg silo {}".format(linea["Pienso"], lp["Kilos"], lp["Silo"]))
             total += float(lp["Kilos"])
-        partes.append("{}: {}".format(linea["Pienso"], ", ".join(trozos)))
+    filas.append("Total {} kg".format(fmt_kg(total)))
     fecha = pedido.get("FechaPedido") or ""
-    fecha_txt = " · Entrega {}/{}".format(fecha[6:8], fecha[4:6]) if len(fecha) == 8 else ""
-    obs = " · Obs: {}".format(pedido["Observaciones"]) if pedido.get("Observaciones") else ""
-    texto = "Granja {} · Lote {} · {} · Total {} kg{}{}. ¿Confirmo?".format(
-        pedido["Granja"], pedido["LoteGranja"], " · ".join(partes), fmt_kg(total), fecha_txt, obs)
+    if len(fecha) == 8:
+        filas.append("Entrega {}/{}".format(fecha[6:8], fecha[4:6]))
+    if pedido.get("Observaciones"):
+        filas.append("Obs: {}".format(pedido["Observaciones"]))
+    filas.append("¿Confirmo? Di sí o no")
+    texto = "\n".join(filas)
     voz = "Pedido de {} kilos para la granja {}. ¿Confirmo?".format(fmt_kg(total), int(pedido["Granja"]) if str(pedido["Granja"]).isdigit() else pedido["Granja"])
     return texto, voz
 
