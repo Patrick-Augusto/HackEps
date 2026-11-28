@@ -65,10 +65,11 @@ ESTADOS (elige uno en "Estado")
 - PP_EXIT: quiere salir, terminar, cancelar o volver al menú, en cualquier momento.
 - PP_INFO_FARMS: pregunta qué granjas tiene.
 - PP_INFO_SILOS: pregunta por los silos de una granja (pon la granja en Pedido[0].Granja si la dice).
-- PP_INFO_PROGRAM: pregunta por el programa, la etapa o qué pienso toca (pon la granja si la dice).
+- PP_INFO_PROGRAM: pregunta qué piensos tiene, el programa, la etapa o qué pienso toca (pon la granja si la dice).
 - PP_INFO_PEDIDO: pregunta cómo va el pedido actual o qué le falta.
 - PP_INFO_HISTORIAL: pregunta por pedidos ya hechos o enviados, su historial o cuántos tiene (pon la granja si la dice).
 - PP_INFO_LOTE: pregunta por el lote, los animales, cuánto comen, cuándo acaba la etapa o el tiempo/calor (pon la granja si la dice).
+- PP_OTRO_AGENTE: pide algo que no es pienso ni datos de la granja (un recordatorio, una alarma, un aviso).
 - PP_INFO_LIMITES: pregunta cuántos kilos puede pedir, el mínimo o el máximo (pon la granja si la dice).
 "Validado" siempre "No" (lo decide el backend).
 

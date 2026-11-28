@@ -526,5 +526,64 @@ class InsightsTest(unittest.TestCase):
         self.assertEqual(out["voice_reply"], "Tienes un pedido hecho desde el reloj. Te lo muestro.")
 
 
+class ConversationRobustnessTest(unittest.TestCase):
+    """Casos reales del reloj (28-29/11): alucinaciones del reconocimiento de voz, un pienso que no existe
+    que se quedaba atascado, peticiones de otro agente y ruido en la confirmación."""
+
+    def _confirmar(self):
+        out, _ = turn("granja 1, seis mil de crecimiento 31 en el silo 1 y cuatro mil en el 2", llm("PP_CAPTURE", VALIDO))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        return out["agent_state"]
+
+    def test_asr_hallucination_changes_nothing(self):
+        out, api = turn("Gracias. SEÑOR PRESIDENTE. Gracias, señoría.", llm("PP_CAPTURE", pedido("0001")))
+        self.assertEqual(out["reply"], "No te he oído bien. Repítelo, por favor.")
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"], [])
+        out, api = turn("eh", llm("PP_CREATE", VALIDO, validado="Si"), prev=self._confirmar())
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertIn("¿Confirmo el pedido? Di sí o no", out["reply"])
+        self.assertEqual(api["created"], [])
+
+    def test_confirm_needs_a_clear_yes(self):
+        state = self._confirmar()
+        for frase in ("me va bien", "no sé", "gracias señor presidente, me parece"):
+            out, api = turn(frase, llm("PP_CREATE", VALIDO), prev=state)
+            self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM", frase)
+            self.assertIn("Di sí o no", out["reply"], frase)
+            self.assertEqual(api["created"], [], frase)
+        out, api = turn("Sí, confírmalo", llm("PP_CREATE", VALIDO), prev=state)
+        self.assertEqual(len(api["created"]), 1)
+
+    def test_negative_kilos_are_asked_again(self):
+        out, _ = turn("granja 1, menos cinco mil kilos de CC-21 al silo 1", llm("PP_CAPTURE", pedido("0001", ("CC-21", [(5000, 1)]))))
+        self.assertIn("mayor que cero", out["reply"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Lineas"][0]["LineasPienso"][0]["Kilos"], "")
+
+    def test_unknown_feed_is_dropped_and_options_listed(self):
+        out, _ = turn("granja 8, diez kilos de pienso para conejo", llm("PP_CAPTURE", pedido("0008", ("conejo", [(10, "")]))))
+        self.assertTrue(out["reply"].startswith("No hay ningún pienso 'conejo'."), out["reply"])
+        self.assertIn("silo 1: CM-20", out["reply"])
+        linea = out["agent_state"]["ModelParms"]["Pedido"][0]["Lineas"][0]
+        self.assertEqual((linea["Pienso"], linea["LineasPienso"][0]["Kilos"]), ("", "10"))
+        # La frase siguiente ya no tropieza con 'conejo'.
+        sigue, _ = turn("quiero pienso para mis cerditos", llm("PP_CAPTURE", out["agent_state"]["ModelParms"]["Pedido"]),
+                        prev=out["agent_state"])
+        self.assertNotIn("conejo", sigue["reply"])
+
+    def test_other_agent_request_is_redirected(self):
+        capture, _ = turn("granja 8", llm("PP_CAPTURE", pedido("0008")))
+        out, api = turn("Avísame en un minuto.", llm("PP_CAPTURE", pedido("0008")), prev=capture["agent_state"])
+        self.assertTrue(out["reply"].startswith("Eso es un recordatorio. Di «salir» y elige Recordatorios."))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0008")
+        self.assertEqual(api["created"], [])
+
+    def test_feed_question_answers_in_plain_words(self):
+        out, _ = turn("¿qué piensos tienes?", llm("PP_INFO_PROGRAM", pedido("0008")))
+        self.assertTrue(out["reply"].startswith("Granja 0008: cada silo lleva su pienso.\nSilo 1: CM-20"), out["reply"])
+        out, _ = turn("¿qué pienso toca?", llm("PP_INFO_PROGRAM", pedido("0001")))
+        self.assertIn("Etapa 2 CC-21: 9100 de 12000 kg (ahora)", out["reply"])
+        self.assertNotIn("Programa", out["reply"])
+
+
 if __name__ == "__main__":
     unittest.main()
