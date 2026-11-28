@@ -24,3 +24,4 @@ watch_chatbot/ota_secret.h
 
 # Local virtualenv
 .venv/
+ngrok.log
