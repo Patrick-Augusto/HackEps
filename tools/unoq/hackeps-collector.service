@@ -1,0 +1,13 @@
+[Unit]
+Description=HackEPS collector.py
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/hackeps
+ExecStart=%h/hackeps/.venv/bin/python tools/unoq/collector.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
