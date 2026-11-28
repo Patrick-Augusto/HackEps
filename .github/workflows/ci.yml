@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Agents + invariants (Python ${{ matrix.python }})
+    # 22.04 still ships Python 3.8, the minimum the SDD requires.
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.8", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tools/check.py diffs against the template commit f569dcd
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Invariants I1-I5 (organizer files, config, firmware scope, unit tests, compile)
+        run: python tools/check.py
+
+      - name: Unit tests (verbose)
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Smoke test - app.py imports and /health answers (no Brain, no registration)
+        run: |
+          python - <<'EOF'
+          import app
+          r = app.app.test_client().get("/health")
+          assert r.status_code == 200, r.status_code
+          body = r.get_json()
+          assert body["ok"] is True and set(body["implemented_agents"]) == {"PedidoPienso", "Recordatorios"}, body
+          print("health ok:", body["device_id"], body["implemented_agents"])
+          EOF
+
+  firmware:
+    name: Watch firmware compiles (ESP32-S3)
+    runs-on: ubuntu-latest
+    env:
+      # Same toolchain and board settings used to flash raton4 (see watch_chatbot.ino header).
+      ESP32_CORE: "4.0.0"
+      FQBN: esp32:esp32:esp32s3:PartitionScheme=app3M_fat9M_16MB,FlashSize=16M
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE }}-json7.4.3-gfx1.7.0
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@${ESP32_CORE}
+          arduino-cli lib install ArduinoJson@7.4.3 "GFX Library for Arduino@1.7.0"
+
+      # ota_secret.h is gitignored, so CI builds the "OTA disabled" path, which must compile too.
+      - name: Compile watch_chatbot
+        run: arduino-cli compile --fqbn "$FQBN" --warnings default watch_chatbot
