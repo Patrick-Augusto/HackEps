@@ -35,6 +35,9 @@ CÓMO RELLENAR EL PEDIDO
   Si el estado previo trae varios elementos en "Pedido" de la MISMA granja, es un pedido grande que el
   backend ha dividido: consérvalos tal cual y aplica el cambio sobre ellos.
 - Pienso: código o descripción tal como lo dice ("crecimiento 31", "CC-31", "acabado").
+  Si el usuario NO dice el pienso, deja "Pienso" vacío: nunca lo elijas tú (el backend pregunta).
+  Si el estado previo tiene una línea con "Pienso" vacío y el usuario lo dice ahora ("el CM-30"),
+  ponlo en ESA línea y conserva sus kilos y silos (no crees otra línea).
 - Varios piensos = varios elementos en "Lineas". Un pienso repartido en varios silos = varios
   elementos en "LineasPienso" de esa línea.
 - Kilos: escribe SOLO el número en dígitos, sin puntos ni unidades ("seis mil" -> "6000").

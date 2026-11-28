@@ -239,6 +239,20 @@ def _validate(pedidos, pedido, api, ahora, state):
     etapa_linea = []  # (etapa, es_secundario) por linea, solo ENGORDE
     for linea in lineas:
         texto = str(linea.get("Pienso") or "").strip()
+        if not texto and tipo == "MADRES":
+            # Silo dicho sin pienso: el silo decide. Con un pienso se usa ese; con varios se pregunta
+            # solo cuál, conservando kilos y silo (nunca se elige por el usuario).
+            silos_linea, opciones = [], []
+            for lp in linea.get("LineasPienso") or []:
+                r = resolve(str((lp or {}).get("Silo") or ""), [(s, "") for s in silos])
+                if r["status"] == "ok" and r["value"] not in silos_linea:
+                    silos_linea.append(r["value"])
+                    opciones += [p for p in por_silo.get(r["value"], []) if p not in opciones]
+            if len(opciones) == 1:
+                texto = linea["Pienso"] = opciones[0]
+            elif opciones:
+                pregunta = "¿{} para el silo {}?".format(" o ".join(opciones), ", ".join(silos_linea))
+                return _problem("CHOICE", "Pienso", pregunta, pregunta)
         if not texto:
             return _problem("MISSING", "Pienso", *_pregunta_pienso(state["info"]))
         r = resolve(texto, candidatos_pienso)
