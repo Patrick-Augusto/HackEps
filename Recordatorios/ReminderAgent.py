@@ -137,7 +137,8 @@ class ReminderAgent:
 
     def is_exit_request(self):
         text = plain_text(self.userMessageText)
-        return text in EXIT_WORDS or text.startswith("salir")
+        # "salir a correr mañana" is a reminder, not an exit.
+        return text in EXIT_WORDS or bool(re.match(r"salir (del?|ya|ahora)\b", text))
 
     def summary(self, reminder, moment):
         """One fact per line for the watch screen, ending in what to say."""
@@ -294,7 +295,7 @@ class ReminderAgent:
             if self.logger:
                 self.logger.exception("[Recordatorios] create_reminder fallo")
             parms["Estado"] = "REM_CONFIRM"
-            parms["Validado"] = "No"
+            parms["Validado"] = "Si"  # keep the confirmed snapshot: one "sí" retries
             self.set_message("No he podido crearlo. ¿Lo intento otra vez?", "No he podido crearlo.")
             return
 
