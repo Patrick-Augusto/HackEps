@@ -599,7 +599,11 @@ bool initAudioHardware() {
   return false;
 }
 
+// Set when a BOOT tap stops the tone of a pre-order alarm; playReminderToneFromSd hands it on.
+static bool preorderBootTapped = false;
+
 bool playWavFileFromSd(const char *filePath, bool updateUi, const String& statusMessage, bool *stoppedByUser) {
+  preorderBootTapped = false;
   if (stoppedByUser != nullptr) {
     *stoppedByUser = false;
   }
@@ -643,6 +647,8 @@ bool playWavFileFromSd(const char *filePath, bool updateUi, const String& status
   USBSerial.println(previewSize - WAV_HEADER_SIZE);
 
   bool bootPressedPrev = false;
+  // A press that began before playback is still owned by recordButton: its release is not a tap here.
+  bool bootTapCounts = !recordButton.isPressed();
   bool bootAdjusting = false;
   bool powerAdjusting = false;
   uint32_t bootPressedMs = 0;
@@ -660,6 +666,11 @@ bool playWavFileFromSd(const char *filePath, bool updateUi, const String& status
       bootAdjusting = false;
       lastBootStepMs = 0;
     } else if (!bootPressed && bootPressedPrev) {
+      if (bootTapCounts && !bootAdjusting && (now - bootPressedMs) >= BUTTON_DEBOUNCE_MS && isPreorderReminder()) {
+        preorderBootTapped = true;
+        break;
+      }
+      bootTapCounts = true;
       bootAdjusting = false;
       bootPressedMs = 0;
       lastBootStepMs = 0;
@@ -775,6 +786,9 @@ bool playReminderToneFromSd() {
     const bool played = playWavFileFromSd(tonePath.c_str(), false, "", &stoppedByUser);
     if (stoppedByUser && reminderOverlay.visible) {
       dismissReminderOverlay(true);
+    } else if (preorderBootTapped) {
+      markUserInteraction();
+      handlePreorderBootRelease();
     }
     if (played) {
       reminderOverlay.tone = toneName;

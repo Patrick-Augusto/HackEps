@@ -1,5 +1,11 @@
 #include "watch_app.h"
 
+// Pre-order alarm token (gitignored, the repo is public): #define PREORDER_TOKEN "..."
+// Without preorden_secret.h a pre-order alarm behaves like any other reminder.
+#if __has_include("preorden_secret.h")
+#include "preorden_secret.h"
+#endif
+
 void startWiFiBackground() {
   if (configuredWifiSsid.length() == 0) {
     return;
@@ -265,6 +271,7 @@ void showReminderOverlay(const String& reminderId, const String& text, const Str
   reminderOverlay.text = sanitizeDisplayText(text, true);
   reminderOverlay.scheduledAt = formatReminderScheduleText(scheduledAt);
   reminderOverlay.tone = normalizedReminderToneName(tone);
+  preorderArmedMs = 0;
 
   if (screenLocked) {
     screenLocked = false;
@@ -284,6 +291,8 @@ void dismissReminderOverlay(bool notifyServer) {
   }
 
   const String reminderId = reminderOverlay.reminderId;
+  const bool rejectPreorder = notifyServer && isPreorderReminder();  // PWR on a pre-order alarm rejects it
+  preorderArmedMs = 0;
   reminderOverlay.visible = false;
   reminderOverlay.reminderId = "";
   reminderOverlay.text = "";
@@ -296,6 +305,90 @@ void dismissReminderOverlay(bool notifyServer) {
   }
 
   setStatusMessage("Recordatorio cerrado", RGB565_CYAN);
+  if (rejectPreorder) {  // best effort: the alarm is already closed whatever the server says
+    const String mensaje = postPreorderAction(reminderId, "rechazar", 5000);
+    if (mensaje.length() > 0) {
+      setStatusMessage(mensaje, RGB565_CYAN);
+    }
+  }
+}
+
+// docs/SDD_PREVISION.md §8: prevision writes "... BOOT confirma, PWR rechaza." in the reminder text.
+bool isPreorderReminder() {
+#ifdef PREORDER_TOKEN
+  return reminderOverlay.visible && reminderOverlay.text.indexOf("BOOT confirma") >= 0;
+#else
+  return false;
+#endif
+}
+
+// POST {"reminder_id", "accion"} to our server; returns its "mensaje" ("" if there was no answer).
+String postPreorderAction(const String& reminderId, const char *accion, uint16_t timeoutMs) {
+#ifdef PREORDER_TOKEN
+  if (reminderId.length() == 0 || WiFi.status() != WL_CONNECTED) {
+    return "";
+  }
+
+  HTTPClient http;
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+  if (!http.begin(secureClient, PREORDER_URL)) {
+    return "";
+  }
+
+  http.setTimeout(timeoutMs);
+  http.setConnectTimeout(timeoutMs);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+  http.addHeader("X-Preorden-Token", PREORDER_TOKEN);
+  http.addHeader("ngrok-skip-browser-warning", "1");
+
+  DynamicJsonDocument requestDoc(256);
+  requestDoc["reminder_id"] = reminderId;
+  requestDoc["accion"] = accion;
+  String requestBody;
+  serializeJson(requestDoc, requestBody);
+
+  const int httpCode = http.POST((uint8_t *)requestBody.c_str(), requestBody.length());
+  String mensaje = "";
+  if (httpCode > 0) {
+    DynamicJsonDocument responseDoc(512);
+    if (!deserializeJson(responseDoc, http.getString())) {
+      mensaje = responseDoc["mensaje"] | "";
+    }
+  }
+  USBSerial.print("Preorden ");
+  USBSerial.print(accion);
+  USBSerial.print(" -> ");
+  USBSerial.println(httpCode);
+  http.end();
+  return mensaje;
+#else
+  return "";
+#endif
+}
+
+// First BOOT arms for PREORDER_ARM_MS ("¿Crear el pedido?"); the second one creates the order.
+void handlePreorderBootRelease() {
+  if (preorderArmedMs == 0) {
+    preorderArmedMs = millis() | 1;  // never 0 while armed
+    renderChatScreen();
+    return;
+  }
+
+  preorderArmedMs = 0;
+  preorderSending = true;
+  renderChatScreen();
+  const String reminderId = reminderOverlay.reminderId;
+  String mensaje = postPreorderAction(reminderId, "confirmar", 15000);
+  preorderSending = false;
+  if (mensaje.length() == 0) {
+    mensaje = "No se pudo confirmar. Inténtalo por voz.";
+  }
+  reminderOverlay.text = "";  // answered: closing it below must not also reject it
+  dismissReminderOverlay(true);
+  addChatMessage(mensaje, false);
+  setStatusMessage(mensaje, RGB565_GREEN);
 }
 
 void pollReminderIfNeeded() {

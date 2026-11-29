@@ -28,6 +28,9 @@ const char *const REMINDER_PENDING_PATH = "/watch/reminders/pending";
 const char *const REMINDER_SHOWN_PATH = "/watch/reminders/shown";
 const char *const REMINDER_DISMISS_PATH = "/watch/reminders/dismiss";
 const uint32_t REMINDER_POLL_INTERVAL_MS = 30000;
+// Pre-order alarm: BOOT twice confirms on our server (Brain has no endpoint for it). Token: preorden_secret.h.
+const char *const PREORDER_URL = "https://ee8b-193-152-126-22.ngrok-free.app/watch/preorden";
+const uint32_t PREORDER_ARM_MS = 10000;
 
 const int RECORD_BUTTON_PIN = 0;
 const uint32_t BUTTON_DEBOUNCE_MS = 40;
@@ -270,6 +273,8 @@ uint8_t audioScratch[AUDIO_CHUNK_BYTES];
 UploadResult uploadTaskResult = {false, "Error HTTP", "", "", "", false, 0};
 ReminderOverlayState reminderOverlay = {false, "", "", "", ""};
 uint32_t lastReminderTonePlayedMs = 0;
+uint32_t preorderArmedMs = 0;
+bool preorderSending = false;
 TaskHandle_t uploadTaskHandle = nullptr;
 volatile bool uploadTaskRunning = false;
 volatile bool uploadTaskResultReady = false;
