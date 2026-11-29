@@ -8,7 +8,8 @@ Auth: one token, $HACKEPS_DASH_TOKEN (EnvironmentFile= in hackeps-dash.service).
 the login form; type the token there (POST /silos/login sets an HttpOnly, SameSite=Strict cookie) or send
 "Authorization: Bearer <T>". The token never travels in a URL: ?token= is ignored (werkzeug and journald log URLs,
 and the Logs tab shows journald). Unset = read pages open (warns at startup), writes fail closed (403).
-Bind address: HACKEPS_DASH_HOST (default 0.0.0.0).
+Bind address: HACKEPS_DASH_HOST (default 0.0.0.0). With HACKEPS_DASH_HOST=127.0.0.1 and no token the panel
+runs without a password (writes included): reach it with `adb forward tcp:8080 tcp:8080` -> http://localhost:8080.
 """
 import hmac
 import logging
@@ -47,8 +48,21 @@ def token_ok(value):
     return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").strip().encode())
 
 
+def solo_local():
+    """No token and bound to loopback: only someone on the board itself (or through `adb forward`) reaches the
+    panel, so it runs without a password, writes included. On 0.0.0.0 without a token, writes stay closed."""
+    if os.environ.get("HACKEPS_DASH_TOKEN") or os.environ.get("HACKEPS_DASH_HOST", "0.0.0.0") not in (
+            "127.0.0.1", "localhost", "::1"):
+        return False
+    # The bind address alone is not proof: the request itself must come from the board, not through a proxy/tunnel.
+    proxied = any(request.headers.get(h) for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+    return request.remote_addr in ("127.0.0.1", "::1") and not proxied
+
+
 def autorizado():
     """Cookie from /silos/login, Bearer header, or the form field. Never the query string."""
+    if solo_local():
+        return True
     bearer = request.headers.get("Authorization", "")
     return any(token_ok(t) for t in (request.cookies.get("dash_token"), request.form.get("token"),
                                      bearer[7:] if bearer.startswith("Bearer ") else ""))
