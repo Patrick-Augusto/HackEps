@@ -294,6 +294,9 @@ def kilos(p):
 GRANDE = pedido("0001", ("CC-31", [(12000, 1), (9000, 2), (9000, 3)]))  # 30000 kg, etapa 3 admite 30800
 
 
+MADRES_60K = pedido("0006", ("CM-40", [(30000, 5), (30000, 6)]))  # 3 trozos de 20000, validos por si solos
+
+
 class SplitTest(unittest.TestCase):
     def assert_split(self, pedidos, n, total):
         res = check(pedidos)
@@ -318,13 +321,27 @@ class SplitTest(unittest.TestCase):
 
     def test_split_many(self):
         data = load_snapshot()
+        for s in data["silos"]["0006"]:
+            s["Capacidad"] = 40000
+        res = validate_pedido(MADRES_60K, fake_pp_api(data), ahora=AHORA)
+        self.assertEqual(code(res), "OK")
+        self.assertEqual([kilos(p) for p in res["pedidos"]], [20000, 20000, 20000])
+        self.assertEqual({p["Granja"] for p in res["pedidos"]}, {"0006"})
+
+    def test_split_mixed_stages_rejected(self):
+        # 0001: el total pasa de etapa 3 a 4, pero los trozos con CC-41 no llevan bastante CC-31 por si solos
+        data = load_snapshot()
         for s in data["silos"]["0001"]:
             s["Capacidad"] = 40000
         res = validate_pedido(pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)])),
                               fake_pp_api(data), ahora=AHORA)
-        self.assertEqual(code(res), "OK")
-        self.assertEqual([kilos(p) for p in res["pedidos"]], [20000, 20000, 20000])
-        self.assertEqual({p["Granja"] for p in res["pedidos"]}, {"0001"})
+        self.assertEqual(code(res), "SPLIT_INVALID")
+
+    def test_split_rejects_part_below_stage_min(self):
+        # 0005 etapa 2 (Real 4800, minimo 8625): el total vale, pero el 2o trozo solo lleva CC-31
+        res = check(pedido("0005", ("CC-21", [(5000, 5)]), ("CC-31", [(8000, 4), (10000, 3), (7000, 5)]), lote="03"))
+        self.assertEqual(code(res), "SPLIT_INVALID")
+        self.assertEqual(len(res["pedidos"]), 1)
 
     def test_split_parts_rejoin(self):
         partes = check(GRANDE)["pedidos"]  # silo 2 queda repartido entre los dos trozos
@@ -343,9 +360,9 @@ class SplitFlowTest(unittest.TestCase):
 
     def test_partial_failure_retry_does_not_duplicate(self):
         data = load_snapshot()
-        for s in data["silos"]["0001"]:
+        for s in data["silos"]["0006"]:
             s["Capacidad"] = 40000
-        tres = pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)]))
+        tres = MADRES_60K
         confirm, _ = turn("x", llm("PP_CAPTURE", tres), api=fake_pp_api(data))
 
         api = fake_pp_api(data)
