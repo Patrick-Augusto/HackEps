@@ -32,7 +32,7 @@ import prevision  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 PORT = int(os.environ.get("DASH_PORT", "8080"))
-UNITS = ("hackeps-app", "hackeps-ngrok", "hackeps-collector", "hackeps-dash")
+UNITS = ("hackeps-app", "hackeps-cf", "hackeps-ngrok", "hackeps-collector", "hackeps-dash")
 AGENT_COLOR = {"PedidoPienso": "#3987e5", "Recordatorios": "#d95926"}  # validated on the dark surface
 CONVERSATION_GAP_S = 600
 TABS = ("resumen", "conversaciones", "pedidos", "granjas", "silos", "brain", "logs")
