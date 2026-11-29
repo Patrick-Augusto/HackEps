@@ -1,0 +1,13 @@
+# Cloudflare quick tunnel to app.py: the URL registered with Brain (ngrok is the fallback). See cf.sh.
+[Unit]
+Description=HackEPS Cloudflare tunnel to app.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/hackeps/tools/unoq/cf.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

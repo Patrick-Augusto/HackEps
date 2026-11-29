@@ -3,7 +3,7 @@
 # Usage on the board: tools/unoq/deploy.sh /tmp/main.bundle
 #   (from the laptop: git bundle create b origin/main && adb push b /tmp/main.bundle && adb shell ...)
 # Tests run before any restart: if anything fails, the code goes back to the previous commit, the running
-# server is never touched and the matrix shows the error X. The lhr tunnel is not restarted (its URL would change).
+# server is never touched and the matrix shows the error X. The tunnels (cf, ngrok, lhr) are not restarted (its URL would change).
 set -euo pipefail
 BUNDLE=${1:?usage: deploy.sh /path/to/main.bundle}
 cd "$HOME/hackeps"
@@ -23,7 +23,7 @@ fail() {
 trap 'fail "line $LINENO"' ERR
 
 touch "$LOCK"   # from here the server leaves the lights to us
-step 5 "Guardando config.py (URL de ngrok)"
+step 5 "Guardando config.py (URL pública)"
 cp config.py /tmp/config.py.bak
 step 15 "Trayendo el bundle"
 git fetch -q "$BUNDLE" refs/remotes/origin/main
@@ -39,6 +39,7 @@ $PY -m unittest discover -s tests -t . 2>&1 | tail -3
 step 85 "Reiniciando servicios"
 cp tools/unoq/*.service "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
+systemctl --user enable --now hackeps-cf   # no-op when already running (a restart would change its URL)
 systemctl --user restart hackeps-app hackeps-dash hackeps-collector
 step 92 "Comprobando /health y /granja/"
 for _ in $(seq 1 20); do
