@@ -70,8 +70,9 @@ def fake_pp_api(data=None, fail=(), preorden=None):
     marcadas = []
     pendiente = [copy.deepcopy(preorden)]
 
-    def preorden_pendiente():
-        return copy.deepcopy(pendiente[0])
+    def preorden_pendiente(granja=None):
+        p = pendiente[0]
+        return copy.deepcopy(p) if p and granja in (None, p["granja"]) else None
 
     def preorden_marcar(id, estado, pedido_id=None, granja=None):
         marcadas.append((id, estado, pedido_id, granja))

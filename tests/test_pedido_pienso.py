@@ -633,7 +633,7 @@ class PreordenTest(unittest.TestCase):
         self.assertEqual(parms["Pedido"][0]["Lineas"][0]["LineasPienso"], [{"Kilos": "5000", "Silo": "1"}])
         self.assertTrue(out["reply"].startswith("Tengo preparado un pedido para Los Almendros:\nCC-21 5000 kg silo 1"),
                         out["reply"])
-        self.assertTrue(out["reply"].endswith("Te quedarías sin pienso en 2 días. ¿Lo confirmo? Di sí o no."), out["reply"])
+        self.assertTrue(out["reply"].endswith("Te quedarías sin pienso en 1 día. ¿Lo confirmo? Di sí o no."), out["reply"])  # 1,8 -> piso, como el recordatorio
         self.assertEqual((api["created"], api["marcadas"]), ([], []))
 
     def test_preorden_yes_creates_one_and_marks_accepted(self):

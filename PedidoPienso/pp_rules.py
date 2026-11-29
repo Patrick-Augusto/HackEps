@@ -40,6 +40,12 @@ def fmt_kg(valor):
     return str(int(valor)) if float(valor).is_integer() else str(valor)
 
 
+def dias_txt(dias):
+    """'1 día' / 'N días' con N = piso de los dias, minimo 1: el recordatorio y el agente dicen lo mismo."""
+    n = max(1, math.floor(dias))
+    return "%d %s" % (n, "día" if n == 1 else "días")
+
+
 def parse_kilos(valor):
     """'6.000', '6000 kg', 6000 -> 6000.0. Vacio -> None. Basura -> -1 (invalido)."""
     if valor is None or str(valor).strip() == "":
