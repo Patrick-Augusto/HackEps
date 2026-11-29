@@ -172,11 +172,11 @@ class MotorTest(unittest.TestCase):
             return json.dumps({"ModelParms": {"Creados": [{"pedido_id": i, "kilos_totales": 1} for i in creados],
                                               "Pedido": pedidos}})
         with sqlite3.connect(db) as con:
-            con.execute("CREATE TABLE turns (ts REAL, reply TEXT, state_json TEXT)")
-            con.executemany("INSERT INTO turns VALUES (?,?,?)", [
-                (1, "Creados: 58. Faltan 1 pedidos. ¿Lo intento otra vez?", estado([58], [pedido, otro])),
-                (2, "Pedidos 58, 59 creados", estado([58, 59], [pedido, otro])),
-                (3, "Pedido 58 creado", estado([58], [pedido]))])  # anuncio repetido: mismo id
+            con.execute("CREATE TABLE turns (ts REAL, reply TEXT, state_json TEXT, delete_conversation INTEGER)")
+            con.executemany("INSERT INTO turns VALUES (?,?,?,?)", [
+                (1, "Creados: 58. Faltan 1 pedidos. ¿Lo intento otra vez?", estado([58], [pedido, otro]), 0),
+                (2, "Pedidos 58, 59 creados", estado([58, 59], [pedido, otro]), 1),
+                (3, "Pedido 58 creado", estado([58], [pedido]), 1)])  # anuncio repetido: mismo id
         con.close()
         pedidos = insights.pedidos_reloj(db=db)
         self.assertEqual([p["ids"] for p in pedidos], ["58", "59"])  # el 58 una vez (el mas reciente); el reintento cae
@@ -418,9 +418,9 @@ class VerificarTest(unittest.TestCase):
             {"Granja": "0001", "FechaPedido": "20261130",
              "Lineas": [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}]}]}})
         with sqlite3.connect(self.db) as con:  # pedido del reloj, anunciado dos veces (dedupe por pedido_id)
-            con.execute("CREATE TABLE turns (ts REAL, reply TEXT, state_json TEXT)")
-            con.executemany("INSERT INTO turns VALUES (?,?,?)", [(1, "Pedido 58 creado", estado),
-                                                                 (2, "Pedido 58 creado", estado)])
+            con.execute("CREATE TABLE turns (ts REAL, reply TEXT, state_json TEXT, delete_conversation INTEGER)")
+            con.executemany("INSERT INTO turns VALUES (?,?,?,1)", [(1, "Pedido 58 creado", estado),
+                                                                   (2, "Pedido 58 creado", estado)])
         con.close()
         self.assertEqual(self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))["estado"], "en camino")
         self.assertEqual(brain.creados, [])
