@@ -181,5 +181,75 @@ class SilosTest(unittest.TestCase):
         self.assertIn("Sin snapshot de Brain", r.get_data(as_text=True))
 
 
+class VerificarAhoraTest(unittest.TestCase):
+    """P5b: "Verificar ahora" runs prevision.verificar (fake Brain, 10:00 clock); lists of pre-orders and alerts."""
+
+    def setUp(self):
+        from tests.test_prevision import DIEZ, FakeReminders, snapshot_db
+        from tools.unoq import granjero
+        self.db, self.brain = snapshot_db(), FakeReminders()
+        with sqlite3.connect(self.db) as con:  # 200 kg in 0001 -> 1,8 days <= plazo 1 + 1: alerta
+            con.executemany("INSERT INTO silo_nivel VALUES (?,?,?,?,'manual')",
+                            [(DIEZ.timestamp(), "0001", s, kg) for s, kg in zip("123", (100, 50, 50))])
+        con.close()
+        for p in (mock.patch.object(dashboard, "DB", self.db), mock.patch.object(granjero, "DB", self.db),
+                  mock.patch.object(dashboard, "now", lambda: DIEZ),
+                  mock.patch.object(dashboard, "brain_api", self.brain.api),
+                  mock.patch.dict(dashboard.ULTIMA, clear=True), mock.patch.dict(os.environ, {"DASH_TOKEN": "s3cret"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.client, self.ahora = dashboard.dash.test_client(), DIEZ
+
+    def click(self, **form):
+        return self.client.post("/silos/verificar", data=dict({"token": "s3cret"}, **form))
+
+    def test_click_sends_one_reminder_per_day_and_lists_render(self):
+        r = self.click()
+        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos&token=s3cret"))
+        (c,) = self.brain.creados
+        self.assertEqual(c["metadata"]["tipo"], "prevision")
+        self.click()
+        self.assertEqual(len(self.brain.creados), 1)  # I7: second click the same day sends nothing
+        page = self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True)
+        self.assertIn("Última verificación", page)
+        self.assertIn("ya avisada hoy", page)  # the last click's result
+        self.assertIn("5.000", page)   # pre-order kilos
+        self.assertIn("CC-21", page)   # pre-order pienso
+        self.assertIn("pendiente", page)
+        self.assertIn("2026-11-29", page)  # alert row
+        self.assertIn("r1", page)
+        self.assertIn('action="/silos/verificar"', page)
+        self.assertNotIn('action="/silos/verificar"', self.client.get("/?tab=silos").get_data(as_text=True))
+
+    def test_token_required_and_job_not_run(self):
+        with mock.patch("prevision.verificar") as verificar:
+            for form in ({"token": ""}, {"token": "nope"}):
+                self.assertEqual(self.click(**form).status_code, 403)
+            with mock.patch.dict(os.environ, {"DASH_TOKEN": ""}):
+                self.assertEqual(self.click(token="").status_code, 403)
+            del os.environ["DASH_TOKEN"]
+            self.assertEqual(self.click().status_code, 403)  # unset -> fail closed
+        verificar.assert_not_called()
+        self.assertEqual(self.brain.creados, [])
+
+    def test_bi_shows_the_stored_pending_preorder(self):
+        from tools.unoq import granjero
+        lineas = [{"Pienso": "XX-99", "LineasPienso": [{"Kilos": "6100", "Silo": "2"}]}]
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO preorden (ts, granja, lineas, kilos, estado) VALUES (1, '0001', ?, 6100, "
+                        "'pendiente')", (json.dumps(lineas),))
+        con.close()
+        p = next(g for g in granjero.bi(ahora=self.ahora)["granjas"] if g["granja"] == "0001")["prevision"]
+        self.assertEqual(p["preorden"], {"kilos": 6100, "pienso": "XX-99"})  # what the watch offers, not recomputed
+        self.assertEqual(set(p), set(granjero.PREVISION))
+
+    def test_granjero_does_not_import_dashboard(self):
+        from tools.unoq import granjero
+        with open(granjero.__file__, encoding="utf-8") as fh:
+            imports = [l for l in fh if l.startswith(("import ", "from "))]
+        self.assertFalse([l for l in imports if "dashboard" in l], imports)
+        self.assertFalse(hasattr(dashboard, "motivo_no_elegible"))
+
+
 if __name__ == "__main__":
     unittest.main()

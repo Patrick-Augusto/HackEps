@@ -22,6 +22,20 @@ def _dia(fecha):
     return datetime.strptime(fecha, "%Y%m%d").date()
 
 
+def motivo_no_elegible(f):
+    """D5: solo engorde con un unico lote activo tiene kg/dia usable. f: un dict de insights.granjas; None si elegible."""
+    i = f["info"]
+    if f["tipo"] != "ENGORDE":
+        return "no elegible: %s" % (f["tipo"] or "tipo desconocido").lower()
+    if not i:
+        return "no elegible: sin lote activo"
+    if len(i["lotes"]) > 1:
+        return "no elegible: varios lotes"
+    if not i.get("kg_dia"):
+        return "no elegible: sin consumo en Brain"
+    return None
+
+
 def consumo_diario(granja):
     """kg/dia de la granja (un dict de insights.granjas): info["kg_dia"] de insights.lote.
     None si madres, sin lote o varios lotes (D5): lote() solo da kg_dia con un unico lote con consumo."""
@@ -303,13 +317,13 @@ def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
     return False
 
 
-def preorden_pendiente(db):
-    """La pre-orden pendiente mas urgente (menor dias_hasta_vacio) o None.
+def preorden_pendiente(db, granja=None):
+    """La pre-orden pendiente mas urgente (menor dias_hasta_vacio) o None; con granja, solo de esa granja (BI).
 
     Contrato congelado (§8): {"id", "granja", "nombre", "lineas", "kilos", "dias_hasta_vacio"}."""
     r = _rows("SELECT p.id, p.granja, f.nombre, p.lineas, p.kilos, p.dias_hasta_vacio FROM preorden p "
-              "LEFT JOIN farms f ON f.granja = p.granja WHERE p.estado = 'pendiente' "
-              "ORDER BY p.dias_hasta_vacio IS NULL, p.dias_hasta_vacio, p.ts DESC LIMIT 1", db=db)
+              "LEFT JOIN farms f ON f.granja = p.granja WHERE p.estado = 'pendiente' AND (? IS NULL OR p.granja = ?) "
+              "ORDER BY p.dias_hasta_vacio IS NULL, p.dias_hasta_vacio, p.ts DESC LIMIT 1", (granja, granja), db)
     return dict(r[0], lineas=json.loads(r[0]["lineas"])) if r else None
 
 

@@ -1,7 +1,8 @@
 """Monitoring page for the UNO Q server: activity, conversations, orders, Brain data, silos, logs.
 
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
-The only write is POST /silos/nivel (a manual silo level, docs/SDD_PREVISION.md §9), gated by $DASH_TOKEN.
+The only writes are POST /silos/nivel (a manual silo level) and POST /silos/verificar ("Verificar ahora": runs the
+alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md §9, both gated by $DASH_TOKEN.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
 """
 import hmac
@@ -78,25 +79,21 @@ def token_ok(value):
     return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
 
 
-def motivo_no_elegible(f):
-    """D5: only fattening farms with a single active lot have a usable kg/day."""
-    i = f["info"]
-    if f["tipo"] != "ENGORDE":
-        return "no elegible: %s" % (f["tipo"] or "tipo desconocido").lower()
-    if not i:
-        return "no elegible: sin lote activo"
-    if len(i["lotes"]) > 1:
-        return "no elegible: varios lotes"
-    if not i.get("kg_dia"):
-        return "no elegible: sin consumo en Brain"
-    return None
+def brain_api():
+    """Reminder calls for "Verificar ahora". Lazy: app.py (and its LLM/Brain config) loads only on the click."""
+    import app
+    return {"create_reminder": app.create_reminder, "list_reminders": app.list_reminders}
+
+
+now = datetime.now  # tests pin the clock (the job only alerts 08:00-21:00)
+ULTIMA = {}  # ponytail: last "Verificar ahora" result in memory, lost on restart; the alerta table keeps the record
 
 
 def silos_view(ahora=None):
     ahora = ahora or datetime.now()
     out = []
     for f in insights.granjas(DB):
-        g = dict(granja=f["granja"], nombre=f["nombre"], motivo=motivo_no_elegible(f), silos=[])
+        g = dict(granja=f["granja"], nombre=f["nombre"], motivo=prevision.motivo_no_elegible(f), silos=[])
         out.append(g)
         if g["motivo"]:
             g["estado"] = "no elegible"
@@ -178,7 +175,10 @@ def index():
         ctx["farms"], ctx["peak_kg"] = farms_view()
         ctx["fecha_corta"] = insights.fecha_corta
     elif tab == "silos":
-        ctx["silos"] = silos_view()
+        ctx["silos"], ctx["ultima"] = silos_view(), ULTIMA
+        ctx["preordenes"] = rows("""SELECT ts, granja, kilos, json_extract(lineas, '$[0].Pienso') AS pienso, estado,
+                                    fecha_entrega FROM preorden ORDER BY ts DESC LIMIT 10""")
+        ctx["alertas"] = rows("SELECT dia, granja, reminder_id FROM alerta ORDER BY dia DESC, ts DESC LIMIT 10")
         # The hidden token only reaches pages opened with ?token=<DASH_TOKEN>; anyone else on the Wi-Fi sees read-only.
         ctx["token"] = os.environ["DASH_TOKEN"] if token_ok(request.args.get("token")) else None
     elif tab == "brain":
@@ -209,6 +209,17 @@ def silo_nivel():
         con.execute("INSERT INTO silo_nivel (ts, granja, silo, kg, origen) VALUES (?,?,?,?, 'manual')",
                     (time.time(), form["granja"], form["silo"], kg))
     con.close()
+    return redirect("/?tab=silos&token=" + os.environ["DASH_TOKEN"], 303)
+
+
+@dash.route("/silos/verificar", methods=["POST"])
+def silos_verificar():
+    """Runs the alert job now, without the collector's quiet window (§7: manual demo action). I7 still holds:
+    at most one reminder per farm and day. The result is shown on the Silos tab; nothing from the form is echoed."""
+    if not token_ok(request.form.get("token")):
+        abort(403)
+    ahora = now()
+    ULTIMA.update(ts=ahora.timestamp(), res=prevision.verificar(ahora, brain_api(), DB))
     return redirect("/?tab=silos&token=" + os.environ["DASH_TOKEN"], 303)
 
 
@@ -256,6 +267,8 @@ form { margin:0 0 12px; } input, button { background:var(--soil); color:var(--ch
 .scroll { overflow-x:auto; }
 td form { display:flex; gap:6px; margin:0; } td form input { width:7.5em; padding:3px 8px; }
 button { cursor:pointer; padding:3px 12px; font-weight:600; } button:hover { border-color:var(--field); }
+form.verificar { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; margin:4px 0 8px; }
+form.verificar button { padding:6px 16px; border-color:var(--field); }
 .farm h2 { margin-bottom:2px; } .estado { font-size:15px; font-weight:600; margin-left:10px; }
 .estado.alerta { color:var(--oxide); } .estado.ok { color:var(--field); } .estado.sin { color:var(--straw); }
 @media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } .tile { padding-right:16px; margin-right:16px; } }
@@ -352,7 +365,20 @@ button { cursor:pointer; padding:3px 12px; font-weight:600; } button:hover { bor
 {% elif tab == 'silos' %}
   {% macro kg(x) %}{{ '{:,.0f}'.format(x).replace(',', '.') }}{% endmacro %}
   <p class="legend">Nivel estimado = último nivel guardado + entregas de pedidos del reloj − consumo medio del lote, repartido por capacidad.
-    {% if not token %}<br>Solo lectura: abre esta pestaña con <code>?tab=silos&amp;token=…</code> (DASH_TOKEN) para guardar niveles.{% endif %}</p>
+    {% if not token %}<br>Solo lectura: abre esta pestaña con <code>?tab=silos&amp;token=…</code> (DASH_TOKEN) para guardar niveles y verificar.{% endif %}</p>
+  {% if token %}<form method="post" action="/silos/verificar" class="verificar">
+    <input type="hidden" name="token" value="{{ token }}"><button>Verificar ahora</button>
+    <span class="muted">Avisa al reloj de las granjas en alerta, como mucho una vez al día por granja.</span></form>{% endif %}
+  {% if ultima %}<h2>Última verificación, {{ hhmm(ultima.ts) }}</h2>
+  <div class="scroll"><table>
+    <tr><th>Granja</th><th>Estado</th><th class="num">Días hasta vacío</th><th class="num">Entrega en</th><th>Detalle</th><th>Recordatorio</th></tr>
+    {% for r in ultima.res %}<tr><td>{{ r.granja }} {{ r.nombre }}</td>
+      <td class="{{ 'bad' if r.estado in ('alerta', 'error') else 'ok' if r.estado == 'ok' else 'muted' }}">{{ r.estado }}</td>
+      <td class="num">{{ '%.1f'|format(r.dias_hasta_vacio)|replace('.', ',') if r.dias_hasta_vacio is not none else '-' }}</td>
+      <td class="num">{{ r.plazo if r.plazo is not none else '-' }}</td>
+      <td class="muted">{{ r.motivo or '' }}</td><td>{{ r.reminder_id or '-' }}</td></tr>
+    {% else %}<tr><td colspan="6" class="muted">Ninguna granja que verificar (o PREVISION_OFF=1).</td></tr>{% endfor %}
+  </table></div>{% endif %}
   {% for g in silos if not g.motivo or g.silos %}<section class="farm">
     <h2>{{ g.granja }} {{ g.nombre }}<span class="estado {{ g.estado.split()[0] }}">{{ g.estado }}</span></h2>
     <p class="legend"><span>{{ '%.1f'|format(g.kg_dia)|replace('.', ',') }} kg/día</span>
@@ -378,6 +404,20 @@ button { cursor:pointer; padding:3px 12px; font-weight:600; } button:hover { bor
   <table><tr><th>Granja</th><th>Motivo</th></tr>
     {% for g in fuera %}<tr><td>{{ g.granja }} {{ g.nombre }}</td><td class="muted">{{ g.motivo }}</td></tr>{% endfor %}</table>{% endif %}
   {% if not silos %}<p class="muted">Sin snapshot de Brain todavía.</p>{% endif %}
+  <h2>Pre-órdenes</h2>
+  <div class="scroll"><table>
+    <tr><th>Preparada</th><th>Granja</th><th class="num">Kilos</th><th>Pienso</th><th>Estado</th><th>Entrega</th></tr>
+    {% for p in preordenes %}<tr><td class="muted">{{ hhmm(p.ts)[:11] }}</td><td>{{ p.granja }}</td>
+      <td class="num">{{ kg(p.kilos) }}</td><td>{{ p.pienso or '-' }}</td>
+      <td class="{{ 'ok' if p.estado == 'aceptada' else '' if p.estado == 'pendiente' else 'muted' }}">{{ p.estado }}</td>
+      <td>{% if p.fecha_entrega %}{{ p.fecha_entrega[6:8] }}/{{ p.fecha_entrega[4:6] }}{% else %}-{% endif %}</td></tr>
+    {% else %}<tr><td colspan="6" class="muted">Ninguna todavía: se preparan cuando una granja entra en alerta.</td></tr>{% endfor %}
+  </table></div>
+  <h2>Avisos al reloj</h2>
+  <table><tr><th>Día</th><th>Granja</th><th>Recordatorio</th></tr>
+    {% for a in alertas %}<tr><td>{{ a.dia }}</td><td>{{ a.granja }}</td>
+      <td>{% if a.reminder_id %}{{ a.reminder_id }}{% else %}<span style="color:var(--straw)">pendiente</span>{% endif %}</td></tr>
+    {% else %}<tr><td colspan="3" class="muted">Ningún aviso enviado todavía.</td></tr>{% endfor %}</table>
 
 {% elif tab == 'brain' %}
   <h2>Programa de pienso: prevista frente a real</h2>

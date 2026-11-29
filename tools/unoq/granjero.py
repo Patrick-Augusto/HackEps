@@ -15,7 +15,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import insights  # noqa: E402
 import prevision  # noqa: E402
 from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO  # noqa: E402
-from tools.unoq.dashboard import motivo_no_elegible  # noqa: E402  (misma regla D5 que el panel)
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bi", "dist")
@@ -42,7 +41,7 @@ def _prevision(g, ahora):
     """Pienso en los silos (SDD_PREVISION §9): lista cerrada PREVISION, nunca filas del SQLite (I8).
     motivo: None si hay prevision; "sin datos" sin nivel del panel; "no elegible: ..." fuera de D5."""
     out = dict.fromkeys(PREVISION, None)
-    out["motivo"] = motivo_no_elegible(g)
+    out["motivo"] = prevision.motivo_no_elegible(g)
     if out["motivo"]:
         return out
     kg_dia = prevision.consumo_diario(g)
@@ -53,8 +52,9 @@ def _prevision(g, ahora):
     total, plazo = sum(estoque.values()), prevision.plazo_entrega(ahora)
     dias = prevision.dias_hasta_vacio(total, kg_dia)
     alerta = prevision.debe_alertar(dias, plazo)
-    # La pre-orden que prepararia el job (P2), solo en alerta; del pedido salen los kilos y el pienso.
-    pre = prevision.preorden(g["granja"], estoque, kg_dia, prevision.brain_snapshot(DB), ahora) if alerta else None
+    # La pendiente guardada es la que ofrece el agente en el reloj; sin ella, la que prepararia el job (P2) en alerta.
+    pre = prevision.preorden_pendiente(DB, g["granja"]) or (
+        prevision.preorden(g["granja"], estoque, kg_dia, prevision.brain_snapshot(DB), ahora) if alerta else None)
     futuras = [e for e in entregas if e["fecha_entrega"] > ahora.strftime("%Y%m%d")]
     return dict(out, kg_dia=round(kg_dia, 1), estoque=round(total), dias_hasta_vacio=round(dias, 1), plazo=plazo,
                 alerta=alerta, serie_14d=prevision.serie_14d(total, kg_dia, futuras, ahora),
