@@ -33,6 +33,14 @@ CREATE TABLE IF NOT EXISTS reminders (reminder_id TEXT PRIMARY KEY, text TEXT, s
                                       tone TEXT, shown_at TEXT, dismissed_at TEXT);
 CREATE TABLE IF NOT EXISTS aux_clima (localidad TEXT, fecha TEXT, tmax REAL, tmin REAL, ts REAL);
 CREATE TABLE IF NOT EXISTS collector_runs (ts REAL, ok INTEGER, seconds REAL, error TEXT);
+-- Prevision (docs/SDD_PREVISION.md §5): niveles del panel, pre-ordenes y un alerta por granja y dia (I7).
+CREATE TABLE IF NOT EXISTS silo_nivel (ts REAL NOT NULL, granja TEXT NOT NULL, silo TEXT NOT NULL,
+                                       kg REAL NOT NULL, origen TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS preorden (id INTEGER PRIMARY KEY, ts REAL NOT NULL, granja TEXT NOT NULL,
+                                     lineas TEXT NOT NULL, kilos REAL NOT NULL, dias_hasta_vacio REAL,
+                                     fecha_entrega TEXT, estado TEXT NOT NULL, reminder_id TEXT, pedido_id TEXT);
+CREATE TABLE IF NOT EXISTS alerta (dia TEXT NOT NULL, granja TEXT NOT NULL, ts REAL NOT NULL, reminder_id TEXT,
+                                   preorden_id INTEGER, PRIMARY KEY (dia, granja));
 """
 
 

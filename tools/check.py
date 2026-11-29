@@ -47,7 +47,7 @@ def i4():
 
 
 def i5():
-    r = run(sys.executable, "-m", "compileall", "-q", "PedidoPienso", "Recordatorios", "tests", "tools")
+    r = run(sys.executable, "-m", "compileall", "-q", "PedidoPienso", "Recordatorios", "tests", "tools", "prevision.py")
     return r.returncode == 0, r.stdout[-2000:]
 
 

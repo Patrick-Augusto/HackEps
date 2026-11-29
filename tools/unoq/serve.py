@@ -17,6 +17,7 @@ from flask import g, request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import app  # noqa: E402  (app.py stays untouched; we only wrap it)
 import insights  # noqa: E402
+import prevision  # noqa: E402
 from tools.unoq import leds  # noqa: E402
 from tools.unoq.granjero import granjero  # noqa: E402
 
@@ -73,10 +74,12 @@ _pp_brain_api = app.build_pedido_pienso_brain_api
 
 
 def pp_brain_api_with_local_data():
-    """Brain helpers plus the board's SQLite data (watch orders, weather) for the hybrid info states."""
+    """Brain helpers plus the board's SQLite data (watch orders, weather, pre-orders) for the hybrid info states."""
     api = _pp_brain_api()
     api["watch_orders"] = lambda granja=None: insights.pedidos_reloj(granja, DB)
     api["weather"] = lambda localidad: insights.clima(localidad, DB)
+    api["preorden_pendiente"] = lambda: prevision.preorden_pendiente(DB)
+    api["preorden_marcar"] = lambda id, estado, pedido_id=None: prevision.preorden_marcar(DB, id, estado, pedido_id)
     return api
 
 
