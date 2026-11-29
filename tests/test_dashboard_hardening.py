@@ -40,8 +40,10 @@ class TokenGateTest(unittest.TestCase):
             c = dashboard.dash.test_client()
             self.assertEqual(c.get("/").status_code, 401)
             self.assertEqual(c.get("/?token=wrong").status_code, 401)
-            r = c.get("/?token=s3cret")
-            self.assertEqual(r.status_code, 200)
+            r = c.get("/?tab=logs&token=s3cret")
+            self.assertEqual(r.status_code, 302)  # token leaves the URL right away
+            self.assertNotIn("token", r.headers["Location"])
+            self.assertIn("tab=logs", r.headers["Location"])
             self.assertIn("httponly", r.headers["Set-Cookie"].lower())
             self.assertEqual(c.get("/?tab=logs").status_code, 200)  # cookie only
             self.assertEqual(dashboard.dash.test_client().get(

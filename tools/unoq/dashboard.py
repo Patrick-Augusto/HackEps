@@ -14,8 +14,9 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from urllib.parse import urlencode
 
-from flask import Flask, Response, render_template_string, request
+from flask import Flask, Response, redirect, render_template_string, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import insights  # noqa: E402
@@ -41,16 +42,15 @@ def require_token():
         return None
     bearer = request.headers.get("Authorization", "")
     bearer = bearer[7:] if bearer.startswith("Bearer ") else ""
-    if any(_token_ok(t) for t in (request.args.get("token"), request.cookies.get("dash_token"), bearer)):
+    if _token_ok(request.args.get("token")):
+        # Swap the query token for a cookie and drop it from the URL (history, refresh, Referer).
+        args = {k: v for k, v in request.args.items() if k != "token"}
+        resp = redirect(request.path + ("?" + urlencode(args) if args else ""))
+        resp.set_cookie("dash_token", request.args["token"], httponly=True, samesite="Lax")
+        return resp
+    if any(_token_ok(t) for t in (request.cookies.get("dash_token"), bearer)):
         return None
     return Response("401 unauthorized: token required\n", 401)
-
-
-@dash.after_request
-def remember_token(resp):
-    if os.environ.get("HACKEPS_DASH_TOKEN") and _token_ok(request.args.get("token")):
-        resp.set_cookie("dash_token", request.args["token"], httponly=True, samesite="Lax")
-    return resp
 
 
 def log_lines():
