@@ -79,7 +79,8 @@ def pp_brain_api_with_local_data():
     api["watch_orders"] = lambda granja=None: insights.pedidos_reloj(granja, DB)
     api["weather"] = lambda localidad: insights.clima(localidad, DB)
     api["preorden_pendiente"] = lambda: prevision.preorden_pendiente(DB)
-    api["preorden_marcar"] = lambda id, estado, pedido_id=None: prevision.preorden_marcar(DB, id, estado, pedido_id)
+    api["preorden_marcar"] = lambda id, estado, pedido_id=None, granja=None: prevision.preorden_marcar(
+        DB, id, estado, pedido_id, granja)
     return api
 
 

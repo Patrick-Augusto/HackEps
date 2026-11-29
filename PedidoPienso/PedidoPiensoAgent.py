@@ -252,7 +252,7 @@ class PedidoPiensoAgent:
             self.chatGPTResponse["ModelParms"]["Creados"] = list(prev.get("Creados") or [])
             return
         if confirmando and texto in NO_WORDS and prev.get("PreordenId") is not None:
-            self._marcar_preorden(prev["PreordenId"], "descartada")
+            self._marcar_preorden(prev["PreordenId"], "descartada", granja=(prev_pedidos or [{}])[0].get("Granja"))
             self.chatGPTResponse["ModelParms"].pop("PreordenId", None)
             self.chatGPTResponse["ModelParms"]["Pedido"] = []
             self._set_state("PP_CAPTURE")
@@ -310,7 +310,7 @@ class PedidoPiensoAgent:
             self._log_error("preorden")
             return False
         if not resultado["ok"]:
-            self._marcar_preorden(pre["id"], "caducada")
+            self._marcar_preorden(pre["id"], "caducada", granja=pre["granja"])
             return False
         parms = self.chatGPTResponse["ModelParms"]
         parms["Pedido"] = resultado["pedidos"]
@@ -328,9 +328,10 @@ class PedidoPiensoAgent:
             nombre, "\n".join(filas), aviso), "Tengo un pedido preparado para {}. ¿Lo confirmo?".format(nombre))
         return True
 
-    def _marcar_preorden(self, id, estado, pedido_id=None):
+    def _marcar_preorden(self, id, estado, pedido_id=None, granja=None):
+        """PreordenId llega del estado del cliente: con granja, prevision solo marca si es de esa granja y pendiente."""
         try:
-            self.brain_api["preorden_marcar"](id, estado, pedido_id)
+            self.brain_api["preorden_marcar"](id, estado, pedido_id, granja)
         except Exception:
             self._log_error("preorden_marcar")  # la pre-orden queda pendiente; la conversación sigue
 
@@ -412,7 +413,7 @@ class PedidoPiensoAgent:
         ids = [c["pedido_id"] for c in creados]
         parms["PedidoId"] = ids[0] if len(ids) == 1 else ids
         if parms.get("PreordenId") is not None:
-            self._marcar_preorden(parms["PreordenId"], "aceptada", parms["PedidoId"])
+            self._marcar_preorden(parms["PreordenId"], "aceptada", parms["PedidoId"], pedidos[0]["Granja"])
         kilos = [c["kilos_totales"] for c in creados]
         kilos_txt = fmt_kg(sum(kilos)) if None not in kilos else "?"
         if len(ids) == 1:

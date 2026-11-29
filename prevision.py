@@ -5,6 +5,7 @@ mas I/O fino sobre el SQLite del UNO Q. verificar (P3) es el unico que llama a B
 Nunca crea pedidos en Brain: solo el agente PedidoPienso, tras el "si" del granjero (I6).
 """
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -16,6 +17,7 @@ from insights import _rows, granjas, pedidos_reloj
 from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, fecha_entrega, fmt_kg, validate_pedido
 
 ESTADOS = ("pendiente", "aceptada", "descartada", "caducada")
+log = logging.getLogger(__name__)
 
 
 def _dia(fecha):
@@ -95,8 +97,15 @@ def serie_14d(total_kg, kg_dia, entregas_futuras, ahora):
 
 
 def en_camino(entregas, ahora):
-    """I9 (parte del reloj): hay un pedido con fecha_entrega >= hoy. La pre-orden aceptada la mira P3."""
+    """I9 (parte del reloj): hay un pedido con fecha_entrega >= hoy. La pre-orden aceptada la suma en_transito."""
     return any(e["fecha_entrega"] >= ahora.strftime("%Y%m%d") for e in entregas)
+
+
+def en_transito(granja, entregas, ahora, db=None):
+    """I9 completo (verificar y el panel): pedido del reloj en camino o pre-orden aceptada con entrega >= hoy."""
+    return en_camino(entregas, ahora) or bool(_rows(
+        "SELECT 1 FROM preorden WHERE granja = ? AND estado = 'aceptada' AND fecha_entrega >= ?",
+        (granja, ahora.strftime("%Y%m%d")), db))
 
 
 def entregas_reloj(granja, db=None):
@@ -221,14 +230,15 @@ def _sql(db, sql, args=()):
 def verificar(ahora, brain_api, db, quiet=None):
     """Job de alerta (§7): por granja elegible con nivel, calcula estoque/dias/plazo; fuera de 08-21 (Madrid),
     con pedido en camino (I9) o con fila en alerta(dia, granja) no alerta. Si debe_alertar: pre-orden
-    (reusa la pendiente si aun valida), reserva alerta (I7), create_reminder; error claro -> borra la reserva.
+    reserva alerta (I7) ANTES de tocar pre-ordenes, pre-orden (reusa la pendiente si aun valida), create_reminder;
+    error claro (o timeout que list_reminders confirma) -> borra la reserva; timeout sin confirmar -> la deja.
     brain_api: {"create_reminder", "list_reminders"} (app.py); quiet(): espera la ventana de silencio antes
     de Brain (el colector; "Verificar ahora" no la pasa). PREVISION_OFF=1 lo apaga.
     Devuelve [{"granja", "nombre", "estado", "motivo", "dias_hasta_vacio", "plazo", "preorden_id", "reminder_id"}].
     Nunca crea pedidos."""
     if os.environ.get("PREVISION_OFF") == "1":
         return []
-    hoy, dia = ahora.strftime("%Y%m%d"), ahora.strftime("%Y-%m-%d")
+    dia = ahora.strftime("%Y-%m-%d")
     snap, out = brain_snapshot(db), []
     for g in granjas(db, hoy=ahora.date()):
         r = {"granja": g["granja"], "nombre": g["nombre"], "estado": "ok", "motivo": None, "dias_hasta_vacio": None,
@@ -251,8 +261,7 @@ def verificar(ahora, brain_api, db, quiet=None):
         if not HORARIO[0] <= ahora.hour < HORARIO[1]:
             r["motivo"] = "fuera de horario"
             continue
-        if en_camino(entregas, ahora) or _rows("SELECT 1 FROM preorden WHERE granja = ? AND estado = 'aceptada' "
-                                               "AND fecha_entrega >= ?", (g["granja"], hoy), db):
+        if en_transito(g["granja"], entregas, ahora, db):
             r.update(estado="en camino", motivo="hay un pedido en camino")
             continue
         if _rows("SELECT 1 FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]), db):
@@ -261,6 +270,11 @@ def verificar(ahora, brain_api, db, quiet=None):
         pre, motivo = preorden_motivo(g["granja"], estoque, kg_dia, snap, ahora)
         if pre is None:
             r["motivo"] = motivo
+            continue
+        try:  # I7: la fila se reserva ANTES de tocar pre-ordenes y de Brain; si ya existe, otro proceso aviso
+            _sql(db, "INSERT INTO alerta (dia, granja, ts) VALUES (?,?,?)", (dia, g["granja"], ahora.timestamp()))
+        except sqlite3.IntegrityError:
+            r["motivo"] = "ya avisada hoy"
             continue
         # reusa la pendiente si aun valida (el agente ya la puede estar ofreciendo); si no, caducada y una nueva
         vieja = _rows("SELECT id, lineas FROM preorden WHERE granja = ? AND estado = 'pendiente' ORDER BY ts DESC "
@@ -276,16 +290,13 @@ def verificar(ahora, brain_api, db, quiet=None):
                            "VALUES (?,?,?,?,?,?,'pendiente')", (ahora.timestamp(), g["granja"], json.dumps(pre["lineas"]),
                                                                 pre["kilos"], dias, fecha_entrega(ahora))).lastrowid
         r["preorden_id"] = pid
-        try:  # I7: la fila se reserva ANTES de Brain; si ya existe, otro proceso aviso
-            _sql(db, "INSERT INTO alerta (dia, granja, ts, preorden_id) VALUES (?,?,?,?)",
-                 (dia, g["granja"], ahora.timestamp(), pid))
-        except sqlite3.IntegrityError:
-            r["motivo"] = "ya avisada hoy"
-            continue
+        _sql(db, "UPDATE alerta SET preorden_id = ? WHERE dia = ? AND granja = ?", (pid, dia, g["granja"]))
         rid = _recordatorio(brain_api, quiet, _texto(g["nombre"], dias),
                             (ahora + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M"), pid, r)
         if rid is False:  # Brain fallo seguro: sin reserva, se reintenta en el proximo ciclo con la misma pre-orden
             _sql(db, "DELETE FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]))
+            continue
+        if r["estado"] == "error":  # timeout sin confirmar: la reserva queda (reminder_id NULL), hoy no se reenvia
             continue
         r["reminder_id"] = rid
         _sql(db, "UPDATE alerta SET reminder_id = ? WHERE dia = ? AND granja = ?", (rid, dia, g["granja"]))
@@ -296,7 +307,9 @@ def verificar(ahora, brain_api, db, quiet=None):
 
 def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
     """reminder_id (o None si Brain no lo devuelve) o False si seguro que no se creo.
-    Timeout: puede haberse creado; se busca en list_reminders por metadata.preorden antes de rendirse."""
+    Timeout: puede haberse creado; se busca en list_reminders por metadata.preorden. Solo si la lista confirma que
+    no esta -> False; si la lista tambien falla -> None con estado "error" (mejor sin duplicado que reintentar hoy).
+    El detalle del error va al log, nunca al resultado (que el panel muestra)."""
     if quiet:
         quiet()
     try:
@@ -307,13 +320,16 @@ def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
         try:
             lista = brain_api["list_reminders"](include_closed=True, limit=200)["reminders"]
         except Exception:
-            lista = []  # ponytail: sin lista no se sabe; se borra la reserva y como mucho sale un duplicado
+            log.warning("prevision: timeout en create_reminder y list_reminders fallo (preorden %s)", pid, exc_info=True)
+            r.update(estado="error", motivo="Brain no respondió a tiempo: no se reintenta hoy")
+            return None
         hecho = next((x for x in lista if str((x.get("metadata") or {}).get("preorden")) == str(pid)), None)
         if hecho:
             return hecho.get("reminder_id")
-        r.update(estado="error", motivo="Brain no respondio a tiempo")
-    except Exception as error:
-        r.update(estado="error", motivo="Brain fallo: %r" % (error,))
+        r.update(estado="error", motivo="Brain no respondió a tiempo")
+    except Exception:
+        log.warning("prevision: create_reminder fallo (preorden %s)", pid, exc_info=True)
+        r.update(estado="error", motivo="Brain falló")
     return False
 
 
@@ -327,12 +343,14 @@ def preorden_pendiente(db, granja=None):
     return dict(r[0], lineas=json.loads(r[0]["lineas"])) if r else None
 
 
-def preorden_marcar(db, id, estado, pedido_id=None):
-    """Cambia el estado de una pre-orden (y guarda pedido_id si viene). True si existia."""
+def preorden_marcar(db, id, estado, pedido_id=None, granja=None):
+    """Cambia el estado de una pre-orden pendiente (y guarda pedido_id si viene); con granja, solo si es de esa granja.
+    id/granja llegan del estado del cliente (/agent): nunca se reabre ni se cambia una ya cerrada. True si cambio."""
     if estado not in ESTADOS:
         raise ValueError("estado invalido: %r" % (estado,))
     with sqlite3.connect(db, timeout=5) as con:
-        cur = con.execute("UPDATE preorden SET estado = ?, pedido_id = COALESCE(?, pedido_id) WHERE id = ?",
-                          (estado, None if pedido_id is None else str(pedido_id), id))
+        cur = con.execute("UPDATE preorden SET estado = ?, pedido_id = COALESCE(?, pedido_id) WHERE id = ? "
+                          "AND estado = 'pendiente' AND (? IS NULL OR granja = ?)",
+                          (estado, None if pedido_id is None else str(pedido_id), id, granja, granja))
     con.close()
     return cur.rowcount > 0

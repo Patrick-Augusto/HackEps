@@ -60,6 +60,19 @@ class PreordenIOTest(unittest.TestCase):
                              ("aceptada", "1234"))
         con.close()
         self.assertFalse(prevision.preorden_marcar(self.db, 99, "caducada"))
+
+    def test_marcar_solo_pendiente_y_de_la_granja(self):
+        """id/granja vienen del estado del cliente (/agent): nunca reabre ni toca otra granja."""
+        self.assertFalse(prevision.preorden_marcar(self.db, 3, "aceptada", 555))  # descartada: no se reabre
+        self.assertFalse(prevision.preorden_marcar(self.db, 4, "aceptada", 555, granja="0001"))  # es de la 0002
+        self.assertTrue(prevision.preorden_marcar(self.db, 2, "aceptada", 1234, granja="0001"))
+        self.assertFalse(prevision.preorden_marcar(self.db, 2, "pendiente"))  # ya aceptada: no vuelve a pendiente
+        self.assertFalse(prevision.preorden_marcar(self.db, 2, "descartada", granja="0001"))
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT id, estado, pedido_id FROM preorden ORDER BY id").fetchall(),
+                             [(1, "pendiente", None), (2, "aceptada", "1234"), (3, "descartada", None),
+                              (4, "pendiente", None)])
+        con.close()
         with self.assertRaises(ValueError):
             prevision.preorden_marcar(self.db, 1, "creada")
 
@@ -73,7 +86,7 @@ class PreordenIOTest(unittest.TestCase):
         self.assertEqual(api["preorden_pendiente"]()["id"], 7)
         api["preorden_marcar"](7, "descartada")
         self.assertIsNone(api["preorden_pendiente"]())
-        self.assertEqual(api["marcadas"], [(7, "descartada", None)])
+        self.assertEqual(api["marcadas"], [(7, "descartada", None, None)])
 
 
 DOMINGO = datetime(2026, 11, 29, 0, 30)  # ejemplo §6
@@ -331,11 +344,12 @@ class VerificarTest(unittest.TestCase):
 
     def test_brain_falla_y_timeout(self):
         brain = FakeReminders("error")
-        r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
-        self.assertEqual(r["estado"], "error")
+        with self.assertLogs("prevision"):
+            r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
+        self.assertEqual((r["estado"], r["motivo"]), ("error", "Brain falló"))  # sin repr: el detalle va al log
         self.assertEqual(self.q("SELECT * FROM alerta"), [])  # reserva borrada
         pid = r["preorden_id"]
-        brain.modo = "timeout"  # sin recordatorio en la lista: tampoco se creo -> reserva borrada
+        brain.modo = "timeout"  # la lista confirma que no esta: tampoco se creo -> reserva borrada
         r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
         self.assertEqual((r["estado"], r["preorden_id"]), ("error", pid))  # misma pre-orden pendiente
         self.assertEqual(self.q("SELECT * FROM alerta"), [])
@@ -347,6 +361,40 @@ class VerificarTest(unittest.TestCase):
         self.assertEqual(len(brain.creados), 1)  # no se reenvia
         self.assertEqual(self.q("SELECT id, estado FROM preorden"), [(pid, "pendiente")])
         self.assertEqual(self.q("SELECT reminder_id, preorden_id FROM alerta"), [("r1", pid)])
+
+    def test_timeout_sin_lista_deja_la_reserva(self):
+        """Timeout y list_reminders tambien falla: no se sabe si se creo -> la reserva queda, hoy no se reenvia."""
+        brain = FakeReminders("timeout", crea_en_timeout=True)
+        api = dict(brain.api(), list_reminders=mock.Mock(side_effect=requests.Timeout()))
+        with self.assertLogs("prevision"):
+            r = self.r0001(prevision.verificar(DIEZ, api, self.db))
+        self.assertEqual((r["estado"], r["reminder_id"]), ("error", None))
+        self.assertEqual(self.q("SELECT reminder_id, preorden_id FROM alerta"), [(None, r["preorden_id"])])
+        brain.modo = None
+        r = self.r0001(prevision.verificar(DIEZ.replace(hour=15), brain.api(), self.db))
+        self.assertEqual(r["motivo"], "ya avisada hoy")
+        self.assertEqual(len(brain.creados), 1)  # sin duplicado
+
+    def test_carrera_reserva_antes_de_tocar_preordenes(self):
+        """Otro proceso reserva alerta(dia, granja) mientras este calcula: no caduca ni crea pre-ordenes."""
+        with sqlite3.connect(self.db) as con:  # pendiente vieja que ya no valida: sin la reserva se caducaria
+            con.execute("INSERT INTO preorden (ts, granja, lineas, kilos, estado) VALUES (1, '0001', ?, 5000, "
+                        "'pendiente')", (json.dumps([{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000",
+                                                                                          "Silo": "9"}]}]),))
+        con.close()
+        original = prevision.preorden_motivo
+
+        def otro_proceso_reserva(*args):
+            prevision._sql(self.db, "INSERT INTO alerta (dia, granja, ts, preorden_id) VALUES "
+                                    "('2026-11-29', '0001', 1, 1)")
+            return original(*args)
+        brain = FakeReminders()
+        with mock.patch.object(prevision, "preorden_motivo", otro_proceso_reserva):
+            r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
+        self.assertEqual((r["motivo"], r["preorden_id"]), ("ya avisada hoy", None))
+        self.assertEqual(self.q("SELECT id, estado FROM preorden"), [(1, "pendiente")])
+        self.assertEqual(self.q("SELECT preorden_id FROM alerta"), [(1,)])
+        self.assertEqual(brain.creados, [])
 
     def test_preorden_caducada(self):
         with sqlite3.connect(self.db) as con:  # pendiente vieja que ya no valida (silo inexistente)

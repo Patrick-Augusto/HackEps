@@ -622,7 +622,7 @@ class PreordenTest(unittest.TestCase):
         out, _ = turn("sí", llm("PP_CREATE", VALIDO), prev=state, api=api)
         self.assertEqual(len(api["created"]), 1)
         self.assertEqual(api["created"][0]["lineas"], [{"pienso": "CC-21", "kilos": 5000, "silo": "1"}])
-        self.assertEqual(api["marcadas"], [(7, "aceptada", 1000)])
+        self.assertEqual(api["marcadas"], [(7, "aceptada", 1000, "0001")])
         self.assertTrue(out["delete_conversation"])
 
     def test_preorden_no_discards_and_clears(self):
@@ -631,7 +631,7 @@ class PreordenTest(unittest.TestCase):
         parms = out["agent_state"]["ModelParms"]
         self.assertEqual((parms["Estado"], parms["Pedido"], "PreordenId" in parms), ("PP_CAPTURE", [], False))
         self.assertEqual(out["reply"], "De acuerdo. ¿Qué quieres pedir?")
-        self.assertEqual((api["created"], api["marcadas"]), ([], [(7, "descartada", None)]))
+        self.assertEqual((api["created"], api["marcadas"]), ([], [(7, "descartada", None, "0001")]))
 
     def test_preorden_other_farm_or_own_lines_skip_offer(self):
         for frase, pedidos in (("pedido para la granja 9", pedido("0009")),
@@ -649,7 +649,32 @@ class PreordenTest(unittest.TestCase):
         out, api = self._oferta(caducada)
         self.assertNotIn("PreordenId", out["agent_state"]["ModelParms"])
         self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_WAITING_REQUEST")
-        self.assertEqual(api["marcadas"], [(7, "caducada", None)])
+        self.assertEqual(api["marcadas"], [(7, "caducada", None, "0001")])
+
+    def test_preorden_marks_real_sqlite_only_for_its_farm(self):
+        """serve.py wiring: the agent passes the validated order's farm; a forged PreordenId of another farm stays."""
+        import json, os, sqlite3, tempfile
+        import prevision
+        from tools.unoq.collector import SCHEMA
+        db = os.path.join(tempfile.mkdtemp(), "p.db")
+        with sqlite3.connect(db) as con:
+            con.executescript(SCHEMA)
+            con.executemany("INSERT INTO preorden (id, ts, granja, lineas, kilos, estado) VALUES (?,1,?,?,5000,'pendiente')",
+                            [(7, "0001", json.dumps(PREORDEN["lineas"])), (8, "0002", "[]")])
+        con.close()
+        real = lambda id, estado, pedido_id=None, granja=None: prevision.preorden_marcar(db, id, estado, pedido_id, granja)
+        out, api = self._oferta()
+        api["preorden_marcar"] = real
+        turn("sí", llm("PP_CREATE", VALIDO), prev=out["agent_state"], api=api)
+        out, api = self._oferta()
+        api["preorden_marcar"] = real
+        forged = copy.deepcopy(out["agent_state"])
+        forged["ModelParms"]["PreordenId"] = 8  # client state is public: points at the 0002 pre-order
+        turn("sí", llm("PP_CREATE", VALIDO), prev=forged, api=api)
+        with sqlite3.connect(db) as con:
+            rows = con.execute("SELECT id, estado, pedido_id FROM preorden ORDER BY id").fetchall()
+        con.close()
+        self.assertEqual(rows, [(7, "aceptada", "1000"), (8, "pendiente", None)])
 
     def test_without_preorden_key_unchanged(self):
         out, api = turn("quiero hacer un pedido", llm("PP_WAITING_REQUEST"))

@@ -25,7 +25,7 @@ def fake_pp_api(data=None, fail=(), preorden=None):
     """fail: nombres de helpers que lanzan error 500. api["calls"] registra cada llamada.
 
     preorden: dict de preorden_pendiente() (§8 SDD_PREVISION); activa preorden_pendiente/preorden_marcar.
-    api["marcadas"] registra cada (id, estado, pedido_id); tras marcar, ya no queda pendiente."""
+    api["marcadas"] registra cada (id, estado, pedido_id, granja); tras marcar, ya no queda pendiente."""
     data = copy.deepcopy(data or load_snapshot())
     calls = []
     created = []
@@ -73,8 +73,8 @@ def fake_pp_api(data=None, fail=(), preorden=None):
     def preorden_pendiente():
         return copy.deepcopy(pendiente[0])
 
-    def preorden_marcar(id, estado, pedido_id=None):
-        marcadas.append((id, estado, pedido_id))
+    def preorden_marcar(id, estado, pedido_id=None, granja=None):
+        marcadas.append((id, estado, pedido_id, granja))
         if pendiente[0] and pendiente[0]["id"] == id and estado != "pendiente":
             pendiente[0] = None
         return True
