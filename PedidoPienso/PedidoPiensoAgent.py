@@ -6,7 +6,7 @@ import insights
 from asr import es_ruido
 from PedidoPienso.pp_matching import norm, resolve
 from PedidoPienso.pp_rules import (
-    KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, default_pedido, flatten_lines, fmt_kg, resumen, validate_pedido,
+    KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, default_pedido, dias_txt, flatten_lines, fmt_kg, resumen, validate_pedido,
 )
 
 # Respuestas cortas que deciden el flujo sin depender del LLM.
@@ -225,6 +225,8 @@ class PedidoPiensoAgent:
             "Message_text": str(llm.get("Message_text") or ""),
             "Message_voice": str(llm.get("Message_voice") or ""),
         }
+        if prev.get("PreordenId") is not None:  # del estado anterior, nunca del LLM
+            self.chatGPTResponse["ModelParms"]["PreordenId"] = prev["PreordenId"]
         misma = not pedidos or _esencia(pedidos) == _esencia(prev_pedidos)
         # un "sí" con un pedido sin líneas y misma granja no enmienda nada (reemisión vacía del LLM)
         sin_enmienda = misma or (not _esencia(pedidos) and {p["Granja"] for p in pedidos} <= {"", (prev_pedidos or [{}])[0].get("Granja")})
@@ -248,9 +250,26 @@ class PedidoPiensoAgent:
                 self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
 
+        if not prev_pedidos and (prev.get("Estado") or "PP_WAITING_REQUEST") == "PP_WAITING_REQUEST" \
+                and self._ofrecer_preorden(pedidos):
+            return
+
         if confirmando and (texto in YES_WORDS or (propuesto == "PP_CREATE" and _es_si(texto) and sin_enmienda)):
             # Se crea lo que el usuario vio en el resumen, no la reemision del LLM.
             self._validate_and_route(prev_pedidos, crear=True)
+            return
+        if confirmando and texto == "espera" and prev.get("PreordenId") is not None:
+            # "espera" no es un "no": la pre-orden sigue pendiente y se vuelve a preguntar
+            self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
+            self._set_state("PP_CONFIRM", "Si")
+            self.set_message("Vale, lo dejo preparado. ¿Lo confirmo? Di sí o no.", "¿Lo confirmo? Di sí o no.")
+            return
+        if confirmando and texto in NO_WORDS and prev.get("PreordenId") is not None:
+            self._marcar_preorden(prev["PreordenId"], "descartada", granja=(prev_pedidos or [{}])[0].get("Granja"))
+            self.chatGPTResponse["ModelParms"].pop("PreordenId", None)
+            self.chatGPTResponse["ModelParms"]["Pedido"] = []
+            self._set_state("PP_CAPTURE")
+            self.set_message("De acuerdo. ¿Qué quieres pedir?", "¿Qué quieres pedir?")
             return
         if confirmando and texto in NO_WORDS:
             self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
@@ -289,10 +308,68 @@ class PedidoPiensoAgent:
 
         self._validate_and_route(pedidos, crear=False)
 
+    def _ofrecer_preorden(self, pedidos):
+        """Conversación nueva con una pre-orden pendiente (SDD_PREVISION §8): se rellena el pedido y se pregunta.
+        Nunca crea: el "sí" pasa por PP_CONFIRM como cualquier pedido (I6). True si la ofrece."""
+        if "preorden_pendiente" not in self.brain_api:
+            return False
+        try:
+            # Las líneas propias del usuario mandan. Si nombra una granja, solo la pre-orden de esa granja.
+            if any(p.get("Lineas") for p in pedidos):
+                return False
+            nombradas = {self._resolve_farm(p["Granja"]) for p in pedidos if p.get("Granja")}
+            if len(nombradas) > 1 or None in nombradas:
+                return False
+            pre = self.brain_api["preorden_pendiente"](granja=next(iter(nombradas), None))
+            if not pre or (nombradas and pre["granja"] not in nombradas):
+                return False
+            resultado = self.validatePedido([dict(default_pedido(), Granja=pre["granja"], Lineas=pre["lineas"])])
+        except Exception:
+            self._log_error("preorden")
+            return False
+        if not resultado["ok"]:
+            self._marcar_preorden(pre["id"], "caducada", granja=pre["granja"])
+            return False
+        parms = self.chatGPTResponse["ModelParms"]
+        parms["Pedido"] = resultado["pedidos"]
+        parms["PreordenId"] = pre["id"]
+        self._set_state("PP_CONFIRM", "Si")
+        texto, _ = resumen(resultado["pedido"], resultado["pedidos"])
+        nombre = pre.get("nombre") or "la granja {}".format(pre["granja"])
+        dias = pre.get("dias_hasta_vacio")
+        aviso = ""
+        if dias is not None:
+            aviso = "Te quedarías sin pienso en {}. ".format(dias_txt(dias))
+        filas = texto.split("\n")[1:-1]  # sin "Granja..., lote" ni "¿Confirmo?": va en la frase
+        self.set_message("Tengo preparado un pedido para {}:\n{}\n{}¿Lo confirmo? Di sí o no.".format(
+            nombre, "\n".join(filas), aviso), "Tengo un pedido preparado para {}. ¿Lo confirmo?".format(nombre))
+        return True
+
+    def _aceptar_preorden(self, id, pedido_id, granja):
+        """Tras crear: la pre-orden ofrecida, o si el usuario dictó su propio pedido, la pendiente de esa granja.
+        Si quedara pendiente se ofrecería otra vez en la próxima conversación: pedido doble."""
+        if id is None and "preorden_pendiente" in self.brain_api:
+            try:
+                id = (self.brain_api["preorden_pendiente"](granja=granja) or {}).get("id")
+            except Exception:
+                self._log_error("preorden")
+        if id is not None:
+            self._marcar_preorden(id, "aceptada", pedido_id, granja)
+
+    def _marcar_preorden(self, id, estado, pedido_id=None, granja=None):
+        """PreordenId llega del estado del cliente: con granja, prevision solo marca si es de esa granja y pendiente."""
+        try:
+            self.brain_api["preorden_marcar"](id, estado, pedido_id, granja)
+        except Exception:
+            self._log_error("preorden_marcar")  # la pre-orden queda pendiente; la conversación sigue
+
     def _validate_and_route(self, pedidos, crear, en_curso=False):
         resultado = self.validatePedido(pedidos)
         parms = self.chatGPTResponse["ModelParms"]
         parms["Pedido"] = resultado["pedidos"]
+        prev_granja = (self._normalize_pedidos(self._prev_parms().get("Pedido")) or [{}])[0].get("Granja")
+        if resultado["pedido"].get("Granja") != prev_granja:
+            parms.pop("PreordenId", None)  # cambió de granja: ya no es la pre-orden
         parms.pop("Sugerencia", None)
         problema = resultado["problem"]
         sugerencia = (resultado["info"] or {}).get("sugerencia")
@@ -363,6 +440,7 @@ class PedidoPiensoAgent:
         parms["Creados"] = creados
         ids = [c["pedido_id"] for c in creados]
         parms["PedidoId"] = ids[0] if len(ids) == 1 else ids
+        self._aceptar_preorden(parms.get("PreordenId"), parms["PedidoId"], pedidos[0]["Granja"])
         kilos = [c["kilos_totales"] for c in creados]
         kilos_txt = fmt_kg(sum(kilos)) if None not in kilos else "?"
         if len(ids) == 1:

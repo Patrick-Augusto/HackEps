@@ -19,6 +19,7 @@ from flask import g, request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import app  # noqa: E402  (app.py stays untouched; we only wrap it)
 import insights  # noqa: E402
+import prevision  # noqa: E402
 from tools.unoq import leds  # noqa: E402
 from tools.unoq.granjero import granjero  # noqa: E402
 
@@ -98,7 +99,7 @@ def _cached(name, fn):
 
 
 def pp_brain_api_with_local_data():
-    """Brain helpers plus the board's SQLite data (watch orders, weather) for the hybrid info states."""
+    """Brain helpers plus the board's SQLite data (watch orders, weather, pre-orders) for the hybrid info states."""
     api = _pp_brain_api()
     # ponytail: 30 s TTL, unbounded dict (few farms), no per-key lock; a stampede costs a duplicate GET.
     for name in _CACHED:
@@ -115,6 +116,9 @@ def pp_brain_api_with_local_data():
     api["create_pedido"] = create_and_invalidate
     api["watch_orders"] = lambda granja=None: insights.pedidos_reloj(granja, DB)
     api["weather"] = lambda localidad: insights.clima(localidad, DB)
+    api["preorden_pendiente"] = lambda granja=None: prevision.preorden_pendiente(DB, granja)
+    api["preorden_marcar"] = lambda id, estado, pedido_id=None, granja=None: prevision.preorden_marcar(
+        DB, id, estado, pedido_id, granja)
     return api
 
 

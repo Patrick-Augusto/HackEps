@@ -613,5 +613,102 @@ class ConversationRobustnessTest(unittest.TestCase):
         self.assertNotIn("Programa", out["reply"])
 
 
+# Pre-orden del exemplo §6 de SDD_PREVISION: 0001 Los Almendros, 5000 kg de CC-21 en el silo 1.
+PREORDEN = {"id": 7, "granja": "0001", "nombre": "Los Almendros", "kilos": 5000, "dias_hasta_vacio": 1.8,
+            "lineas": [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}]}
+
+
+class PreordenTest(unittest.TestCase):
+    """SDD_PREVISION §8: la conversación nueva empieza por la pre-orden; solo un "sí" claro la crea (I6)."""
+
+    def _oferta(self, preorden=PREORDEN):
+        api = fake_pp_api(preorden=preorden)
+        out, _ = turn("quiero hacer un pedido", llm("PP_WAITING_REQUEST"), api=api)
+        return out, api
+
+    def test_preorden_offer_on_new_conversation(self):
+        out, api = self._oferta()
+        parms = out["agent_state"]["ModelParms"]
+        self.assertEqual((parms["Estado"], parms["Validado"], parms["PreordenId"]), ("PP_CONFIRM", "Si", 7))
+        self.assertEqual(parms["Pedido"][0]["Lineas"][0]["LineasPienso"], [{"Kilos": "5000", "Silo": "1"}])
+        self.assertTrue(out["reply"].startswith("Tengo preparado un pedido para Los Almendros:\nCC-21 5000 kg silo 1"),
+                        out["reply"])
+        self.assertTrue(out["reply"].endswith("Te quedarías sin pienso en 1 día. ¿Lo confirmo? Di sí o no."), out["reply"])  # 1,8 -> piso, como el recordatorio
+        self.assertEqual((api["created"], api["marcadas"]), ([], []))
+
+    def test_preorden_yes_creates_one_and_marks_accepted(self):
+        out, api = self._oferta()
+        state = out["agent_state"]
+        # ruido y frases vagas: el PreordenId sobrevive y no se crea nada (I6)
+        for frase in ("eh", "me va bien", "no sé"):
+            out, _ = turn(frase, llm("PP_CREATE", copy.deepcopy(state["ModelParms"]["Pedido"])), prev=state, api=api)
+            self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM", frase)
+            self.assertEqual(out["agent_state"]["ModelParms"]["PreordenId"], 7, frase)
+            self.assertIn("Di sí o no", out["reply"], frase)
+            self.assertEqual((api["created"], api["marcadas"]), ([], []), frase)
+            state = out["agent_state"]
+        out, _ = turn("sí", llm("PP_CREATE", VALIDO), prev=state, api=api)
+        self.assertEqual(len(api["created"]), 1)
+        self.assertEqual(api["created"][0]["lineas"], [{"pienso": "CC-21", "kilos": 5000, "silo": "1"}])
+        self.assertEqual(api["marcadas"], [(7, "aceptada", 1000, "0001")])
+        self.assertTrue(out["delete_conversation"])
+
+    def test_preorden_no_discards_and_clears(self):
+        out, api = self._oferta()
+        out, _ = turn("no", llm("PP_CONFIRM", out["agent_state"]["ModelParms"]["Pedido"]), prev=out["agent_state"], api=api)
+        parms = out["agent_state"]["ModelParms"]
+        self.assertEqual((parms["Estado"], parms["Pedido"], "PreordenId" in parms), ("PP_CAPTURE", [], False))
+        self.assertEqual(out["reply"], "De acuerdo. ¿Qué quieres pedir?")
+        self.assertEqual((api["created"], api["marcadas"]), ([], [(7, "descartada", None, "0001")]))
+
+    def test_preorden_other_farm_or_own_lines_skip_offer(self):
+        for frase, pedidos in (("pedido para la granja 9", pedido("0009")),
+                               ("granja 1, seis mil de crecimiento 31 en el silo 1 y cuatro mil en el 2", VALIDO)):
+            api = fake_pp_api(preorden=PREORDEN)
+            out, _ = turn(frase, llm("PP_CAPTURE", pedidos), api=api)
+            self.assertNotIn("PreordenId", out["agent_state"]["ModelParms"], frase)
+            self.assertNotIn("Tengo preparado", out["reply"], frase)
+            self.assertEqual(api["marcadas"], [], frase)  # sigue pendiente
+        self.assertIn("Total 10000 kg", out["reply"])
+
+    def test_preorden_invalid_is_expired_not_offered(self):
+        caducada = copy.deepcopy(PREORDEN)
+        caducada["lineas"][0]["LineasPienso"][0]["Silo"] = "7"
+        out, api = self._oferta(caducada)
+        self.assertNotIn("PreordenId", out["agent_state"]["ModelParms"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_WAITING_REQUEST")
+        self.assertEqual(api["marcadas"], [(7, "caducada", None, "0001")])
+
+    def test_preorden_marks_real_sqlite_only_for_its_farm(self):
+        """serve.py wiring: the agent passes the validated order's farm; a forged PreordenId of another farm stays."""
+        import json, os, sqlite3, tempfile
+        import prevision
+        from tools.unoq.collector import SCHEMA
+        db = os.path.join(tempfile.mkdtemp(), "p.db")
+        with sqlite3.connect(db) as con:
+            con.executescript(SCHEMA)
+            con.executemany("INSERT INTO preorden (id, ts, granja, lineas, kilos, estado) VALUES (?,1,?,?,5000,'pendiente')",
+                            [(7, "0001", json.dumps(PREORDEN["lineas"])), (8, "0002", "[]")])
+        con.close()
+        real = lambda id, estado, pedido_id=None, granja=None: prevision.preorden_marcar(db, id, estado, pedido_id, granja)
+        out, api = self._oferta()
+        api["preorden_marcar"] = real
+        turn("sí", llm("PP_CREATE", VALIDO), prev=out["agent_state"], api=api)
+        out, api = self._oferta()
+        api["preorden_marcar"] = real
+        forged = copy.deepcopy(out["agent_state"])
+        forged["ModelParms"]["PreordenId"] = 8  # client state is public: points at the 0002 pre-order
+        turn("sí", llm("PP_CREATE", VALIDO), prev=forged, api=api)
+        with sqlite3.connect(db) as con:
+            rows = con.execute("SELECT id, estado, pedido_id FROM preorden ORDER BY id").fetchall()
+        con.close()
+        self.assertEqual(rows, [(7, "aceptada", "1000"), (8, "pendiente", None)])
+
+    def test_without_preorden_key_unchanged(self):
+        out, api = turn("quiero hacer un pedido", llm("PP_WAITING_REQUEST"))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_WAITING_REQUEST")
+        self.assertNotIn("preorden_pendiente", api)
+
+
 if __name__ == "__main__":
     unittest.main()

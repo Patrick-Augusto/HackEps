@@ -1,56 +1,65 @@
-"""Read-only monitoring page for the UNO Q server: activity, conversations, orders, Brain data, logs.
+"""Monitoring page for the UNO Q server: activity, conversations, orders, Brain data, silos, logs.
 
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
+The only writes are POST /silos/nivel (a manual silo level) and POST /silos/verificar ("Verificar ahora": runs the
+alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md §9.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
-Auth: set HACKEPS_DASH_TOKEN (e.g. Environment= in hackeps-dash.service) and open http://<board-ip>:8080/?token=<T>
-once (sets a cookie) or send "Authorization: Bearer <T>". Unset = open panel (warns at startup).
+Auth: one token, $HACKEPS_DASH_TOKEN (EnvironmentFile= in hackeps-dash.service). Without it every page answers with
+the login form; type the token there (POST /silos/login sets an HttpOnly, SameSite=Strict cookie) or send
+"Authorization: Bearer <T>". The token never travels in a URL: ?token= is ignored (werkzeug and journald log URLs,
+and the Logs tab shows journald). Unset = read pages open (warns at startup), writes fail closed (403).
 Bind address: HACKEPS_DASH_HOST (default 0.0.0.0).
 """
 import hmac
 import logging
+import math
 import os
 import sqlite3
 import subprocess
 import sys
 import time
 from datetime import datetime
-from urllib.parse import urlencode
+from urllib.parse import urlsplit
 
-from flask import Flask, Response, redirect, render_template_string, request
+from flask import Flask, abort, redirect, render_template_string, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import insights  # noqa: E402
+import prevision  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 PORT = int(os.environ.get("DASH_PORT", "8080"))
 UNITS = ("hackeps-app", "hackeps-ngrok", "hackeps-collector", "hackeps-dash")
 AGENT_COLOR = {"PedidoPienso": "#3987e5", "Recordatorios": "#d95926"}  # validated on the dark surface
 CONVERSATION_GAP_S = 600
+TABS = ("resumen", "conversaciones", "pedidos", "granjas", "silos", "brain", "logs")
 LHR_URL_FILE = os.environ.get("LHR_URL_FILE", os.path.expanduser("~/hackeps-data/lhr_url.txt"))
 
 dash = Flask(__name__)
+logging.getLogger("werkzeug").setLevel(logging.WARNING)  # no access log: request lines never reach journald
+log = logging.getLogger(__name__)
 
 
-def _token_ok(given):
+def token_ok(value):
+    """Fail closed: without HACKEPS_DASH_TOKEN in the environment no token is valid."""
     expected = os.environ.get("HACKEPS_DASH_TOKEN", "")
-    return bool(given) and hmac.compare_digest(given.encode(), expected.encode())
+    return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
+
+
+def autorizado():
+    """Cookie from /silos/login, Bearer header, or the form field. Never the query string."""
+    bearer = request.headers.get("Authorization", "")
+    return any(token_ok(t) for t in (request.cookies.get("dash_token"), request.form.get("token"),
+                                     bearer[7:] if bearer.startswith("Bearer ") else ""))
 
 
 @dash.before_request
 def require_token():
-    if not os.environ.get("HACKEPS_DASH_TOKEN"):
+    """Whole panel behind the token. POSTs pass: each one checks Origin + token itself and fails closed (403)."""
+    if request.method == "POST" or not os.environ.get("HACKEPS_DASH_TOKEN") or autorizado():
         return None
-    bearer = request.headers.get("Authorization", "")
-    bearer = bearer[7:] if bearer.startswith("Bearer ") else ""
-    if _token_ok(request.args.get("token")):
-        # Swap the query token for a cookie and drop it from the URL (history, refresh, Referer).
-        args = {k: v for k, v in request.args.items() if k != "token"}
-        resp = redirect(request.path + ("?" + urlencode(args) if args else ""))
-        resp.set_cookie("dash_token", request.args["token"], httponly=True, samesite="Lax")
-        return resp
-    if any(_token_ok(t) for t in (request.cookies.get("dash_token"), bearer)):
-        return None
-    return Response("401 unauthorized: token required\n", 401)
+    tab = request.args.get("tab")
+    return render_template_string(PAGE, tab="login", next_tab=tab if tab in TABS else "resumen"), 401
 
 
 def log_lines():
@@ -104,6 +113,50 @@ def farms_view():
     return out, peak
 
 
+def mismo_origen():
+    """SameSite=Strict already stops cross-site POSTs; an Origin header that is not this host is rejected too."""
+    origin = request.headers.get("Origin")
+    return origin is None or urlsplit(origin).netloc == request.host
+
+
+def brain_api():
+    """Reminder calls for "Verificar ahora". Lazy: app.py (and its LLM/Brain config) loads only on the click."""
+    import app
+    return {"create_reminder": app.create_reminder, "list_reminders": app.list_reminders}
+
+
+now = datetime.now  # tests pin the clock (the job only alerts 08:00-21:00)
+ULTIMA = {}  # ponytail: last "Verificar ahora" result in memory, lost on restart; the alerta table keeps the record
+
+
+def silos_view(ahora=None):
+    ahora = ahora or datetime.now()
+    out = []
+    for f in insights.granjas(DB):
+        g = dict(granja=f["granja"], nombre=f["nombre"], motivo=prevision.motivo_no_elegible(f), silos=[])
+        out.append(g)
+        if g["motivo"]:
+            g["estado"] = "no elegible"
+            continue
+        kg_dia = prevision.consumo_diario(f)
+        puntos = prevision.ultimos_puntos(f["granja"], DB)
+        if not puntos:
+            g.update(estado="sin datos", motivo="sin datos: Brain no tiene silos con capacidad para esta granja")
+            continue
+        entregas = prevision.entregas_reloj(f["granja"], DB, f["pedidos"])
+        estoque = prevision.estoque_hoy(puntos, entregas, kg_dia, ahora)
+        g.update(kg_dia=kg_dia, plazo=prevision.plazo_entrega(ahora),
+                 silos=[dict(p, estimado=estoque[p["silo"]]) for p in puntos])
+        if any(v is None for v in estoque.values()):
+            g["estado"] = "sin datos"
+            continue
+        g["dias"] = prevision.dias_hasta_vacio(sum(estoque.values()), kg_dia)
+        g["estado"] = "alerta" if prevision.debe_alertar(g["dias"], g["plazo"]) else "ok"
+        if g["estado"] == "alerta" and prevision.en_transito(f["granja"], entregas, ahora, DB):  # I9, as verificar
+            g.update(estado="en camino", motivo="hay un pedido en camino")
+    return out
+
+
 def activity(hours=24):
     """Turns per hour per agent, last `hours`, as SVG-ready bars."""
     now = time.time()
@@ -134,7 +187,11 @@ def journal(lines, query):
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.splitlines()
     except Exception as error:
-        out = ["journalctl failed: %r" % error]
+        log.warning("journalctl failed: %r", error)  # detail in the log, never on the page
+        out = ["journalctl falló"]
+    secret = os.environ.get("HACKEPS_DASH_TOKEN")
+    if secret:  # old journald lines (or a pasted ?token=) may still carry it
+        out = [l.replace(secret, "[token]") for l in out]
     if query:
         out = [l for l in out if query.lower() in l.lower()]
     return out[::-1]
@@ -164,6 +221,12 @@ def index():
     elif tab == "granjas":
         ctx["farms"], ctx["peak_kg"] = farms_view()
         ctx["fecha_corta"] = insights.fecha_corta
+    elif tab == "silos":
+        ctx["silos"], ctx["ultima"] = silos_view(), ULTIMA
+        ctx["preordenes"] = rows("""SELECT ts, granja, kilos, json_extract(lineas, '$[0].Pienso') AS pienso, estado,
+                                    fecha_entrega FROM preorden ORDER BY ts DESC LIMIT 10""")
+        ctx["alertas"] = rows("SELECT dia, granja, reminder_id FROM alerta ORDER BY dia DESC, ts DESC LIMIT 10")
+        ctx["autorizado"] = autorizado()  # anyone else on the Wi-Fi sees read-only plus the login form
     elif tab == "brain":
         ctx["program"] = rows("""SELECT p.*, f.nombre, f.tipo, f.vigente FROM program p LEFT JOIN farms f USING (granja)
                                  ORDER BY p.granja, CAST(COALESCE(p.etapa, p.silo) AS INT)""")
@@ -174,8 +237,53 @@ def index():
     return render_template_string(PAGE, **ctx)
 
 
+@dash.route("/silos/login", methods=["POST"])
+def silos_login():
+    """The panel login: HACKEPS_DASH_TOKEN once, in a POST body; afterwards the HttpOnly cookie.
+    Wrong or unset token: 403, no cookie."""
+    if not mismo_origen() or not token_ok(request.form.get("token")):
+        abort(403)
+    tab = request.form.get("tab")  # only a known tab name: never an open redirect
+    resp = redirect("/?tab=" + (tab if tab in TABS else "silos"), 303)
+    resp.set_cookie("dash_token", os.environ["HACKEPS_DASH_TOKEN"], httponly=True, samesite="Strict", path="/")
+    return resp
+
+
+@dash.route("/silos/nivel", methods=["POST"])
+def silo_nivel():
+    """Stores a manual level point. Never echoes the input back."""
+    form = request.form
+    if not mismo_origen() or not autorizado():
+        abort(403)
+    silo = rows("SELECT capacidad FROM silos WHERE granja = ? AND silo = ?", (form.get("granja", ""), form.get("silo", "")))
+    try:
+        kg = float(form.get("kg", ""))
+    except ValueError:
+        kg = math.nan
+    if not silo or not 0 <= kg <= float(silo[0]["capacidad"] or 0):  # nan/inf fail the comparison
+        return "Nivel no guardado: el silo no existe o los kg no están entre 0 y su capacidad.", 400
+    con = sqlite3.connect(DB, timeout=5)
+    with con:
+        con.execute("INSERT INTO silo_nivel (ts, granja, silo, kg, origen) VALUES (?,?,?,?, 'manual')",
+                    (time.time(), form["granja"], form["silo"], kg))
+    con.close()
+    return redirect("/?tab=silos", 303)
+
+
+@dash.route("/silos/verificar", methods=["POST"])
+def silos_verificar():
+    """Runs the alert job now, without the collector's quiet window (§7: manual demo action). I7 still holds:
+    at most one reminder per farm and day. The result is shown on the Silos tab; nothing from the form is echoed."""
+    if not mismo_origen() or not autorizado():
+        abort(403)
+    ahora = now()
+    ULTIMA.update(ts=ahora.timestamp(), res=prevision.verificar(ahora, brain_api(), DB))
+    return redirect("/?tab=silos", 303)
+
+
 PAGE = """<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>raton4 monitor</title>
 {% if tab in ('resumen', 'logs') %}<meta http-equiv="refresh" content="15">{% endif %}
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -214,20 +322,33 @@ svg text { fill:var(--dust); font:12px "Barlow Semi Condensed", sans-serif; }
 .msg .who { color:var(--dust); font-size:13px; display:block; }
 .user { color:var(--chalk); } .bot { color:#cfcbbf; }
 pre { font:13px/1.5 ui-monospace, Menlo, monospace; white-space:pre-wrap; word-break:break-word; margin:0; }
-form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); border:1px solid var(--line); padding:6px 10px; font:inherit; }
+form { margin:0 0 12px; } input, button { background:var(--soil); color:var(--chalk); border:1px solid var(--line); padding:6px 10px; font:inherit; }
 .scroll { overflow-x:auto; }
+td form { display:flex; gap:6px; margin:0; } td form input { width:7.5em; padding:3px 8px; }
+button { cursor:pointer; padding:3px 12px; font-weight:600; } button:hover { border-color:var(--field); }
+form.verificar { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; margin:4px 0 8px; }
+form.verificar button { padding:6px 16px; border-color:var(--field); }
+.farm h2 { margin-bottom:2px; } .estado { font-size:15px; font-weight:600; margin-left:10px; }
+.estado.alerta { color:var(--oxide); } .estado.ok { color:var(--field); } .estado.sin { color:var(--straw); }
+.estado.en { color:var(--dust); }
 @media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } .tile { padding-right:16px; margin-right:16px; } }
 </style></head><body>
 <header>
   <h1>raton4</h1>
-  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('brain','Datos Brain'),('logs','Logs')] %}
+  {% if tab != 'login' %}<nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('silos','Silos'),('brain','Datos Brain'),('logs','Logs')] %}
     <a href="?tab={{t}}" {% if tab == t %}aria-current="page"{% endif %}>{{label}}</a>{% endfor %}</nav>
   <div class="health">Brain snapshot:
     {% if last_run %}<span class="{{ 'ok' if last_run.ok else 'bad' }}">{{ 'ok' if last_run.ok else 'falló' }}</span> {{ hhmm(last_run.ts) }}
     {% else %}<span class="muted">todavía no</span>{% endif %}
-    {% if lhr_url %} · Granjero: <a href="{{ lhr_url }}" style="color:inherit">{{ lhr_url }}</a>{% endif %}</div>
+    {% if lhr_url %} · Granjero: <a href="{{ lhr_url }}" style="color:inherit">{{ lhr_url }}</a>{% endif %}</div>{% endif %}
 </header>
 <main>
+{% if tab == 'login' %}
+  <form method="post" action="/silos/login" class="verificar">
+    <input type="hidden" name="tab" value="{{ next_tab }}">
+    <input type="password" name="token" required autocomplete="current-password" aria-label="Token del panel"><button>Entrar</button>
+    <span class="muted">Panel protegido: entra con el token del panel (HACKEPS_DASH_TOKEN).</span></form>
+{% else %}
 <div class="tiles" aria-label="Últimas 24 horas">
   <div class="tile"><b>{{ kpi.turns or 0 }}</b><span>turnos en 24 h</span></div>
   <div class="tile"><b class="{{ 'bad' if kpi.errors else '' }}">{{ kpi.errors or 0 }}</b><span>errores</span></div>
@@ -301,11 +422,71 @@ form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); bo
           <rect width="90" height="10" rx="3" fill="#2a2620"/><rect width="{{ 90 * i.kg_animal / peak_kg }}" height="10" rx="3" fill="#8cc63f"/></svg>
           {{ '%.1f'|format(i.kg_animal)|replace('.', ',') }}{% elif f.tipo == 'MADRES' %}<span class="muted">sin consumo en Brain</span>{% else %}<span class="muted">-</span>{% endif %}</td>
       <td>{% if i and i.pienso %}{{ i.etapa }} {{ i.pienso }}: {% if not i.pendiente %}completa{% if i.siguiente %}, sigue {{ i.siguiente }}{% endif %}{% else %}faltan {{ '%.0f'|format(i.pendiente) }} kg{% if i.dias_etapa %}, ~{{ i.dias_etapa }} días{% else %} <span class="muted">(varios lotes)</span>{% endif %}{% endif %}{% else %}<span class="muted">-</span>{% endif %}</td>
-      <td class="num">{% for d in f.clima %}<span class="{{ 'bad' if d.tmax >= 30 else '' }}">{{ '%.0f'|format(d.tmax) }}</span>{% if not loop.last %} / {% endif %}{% else %}<span class="muted">-</span>{% endfor %}</td>
+      <td class="num">{% for d in f.clima if d.tmax is not none %}<span class="{{ 'bad' if d.tmax >= 30 else '' }}">{{ '%.0f'|format(d.tmax) }}</span>{% if not loop.last %} / {% endif %}{% else %}<span class="muted">-</span>{% endfor %}</td>
       <td>{% if f.pedido %}{{ f.pedido.ids }}: {{ '%.0f'|format(f.pedido.kilos) }} kg {{ f.pedido.piensos|join('+') }}<br><span class="muted">{{ fecha_corta(f.pedido.ts) }}</span>{% else %}<span class="muted">ninguno</span>{% endif %}</td>
       <td>{% for a in f.avisos %}<span class="{{ 'bad' if 'Calor' in a or 'vigente' in a else '' }}" style="{{ '' if 'Calor' in a or 'vigente' in a else 'color:var(--straw)' }}">{{ a }}</span><br>{% else %}<span class="muted">-</span>{% endfor %}</td>
     </tr>{% else %}<tr><td colspan="9" class="muted">Sin snapshot de Brain todavía.</td></tr>{% endfor %}
   </table></div>
+
+{% elif tab == 'silos' %}
+  {% macro kg(x) %}{{ '{:,.0f}'.format(x).replace(',', '.') }}{% endmacro %}
+  <p class="legend">Nivel estimado = último nivel guardado + entregas de pedidos del reloj − consumo medio del lote, repartido por capacidad.
+  </p>
+  {% if not autorizado %}<form method="post" action="/silos/login" class="verificar">
+    <input type="password" name="token" required autocomplete="current-password" aria-label="Token del panel"><button>Entrar</button>
+    <span class="muted">Solo lectura: entra con el token del panel para guardar niveles y verificar.</span></form>{% endif %}
+  {% if autorizado %}<form method="post" action="/silos/verificar" class="verificar">
+    <button>Verificar ahora</button>
+    <span class="muted">Avisa al reloj de las granjas en alerta, como mucho una vez al día por granja.</span></form>{% endif %}
+  {% if ultima %}<h2>Última verificación, {{ hhmm(ultima.ts) }}</h2>
+  <div class="scroll"><table>
+    <tr><th>Granja</th><th>Estado</th><th class="num">Días hasta vacío</th><th class="num">Entrega en</th><th>Detalle</th><th>Recordatorio</th></tr>
+    {% for r in ultima.res %}<tr><td>{{ r.granja }} {{ r.nombre }}</td>
+      <td class="{{ 'bad' if r.estado in ('alerta', 'error') else 'ok' if r.estado == 'ok' else 'muted' }}">{{ r.estado }}</td>
+      <td class="num">{{ '%.1f'|format(r.dias_hasta_vacio)|replace('.', ',') if r.dias_hasta_vacio is not none else '-' }}</td>
+      <td class="num">{{ r.plazo if r.plazo is not none else '-' }}</td>
+      <td class="muted">{{ r.motivo or '' }}</td><td>{{ r.reminder_id or '-' }}</td></tr>
+    {% else %}<tr><td colspan="6" class="muted">Ninguna granja que verificar (o PREVISION_OFF=1).</td></tr>{% endfor %}
+  </table></div>{% endif %}
+  {% for g in silos if not g.motivo or g.silos %}<section class="farm">
+    <h2>{{ g.granja }} {{ g.nombre }}<span class="estado {{ g.estado.split()[0] }}">{{ g.estado }}</span>{% if g.motivo %} <span class="muted">· {{ g.motivo }}</span>{% endif %}</h2>
+    <p class="legend"><span>{{ '%.1f'|format(g.kg_dia)|replace('.', ',') }} kg/día</span>
+      <span>{% if g.dias is defined %}vacío en {{ '%.1f'|format(g.dias)|replace('.', ',') }} días{% else %}falta el nivel de algún silo{% endif %}</span>
+      <span>entrega en {{ g.plazo }} {{ 'día' if g.plazo == 1 else 'días' }}</span></p>
+    <div class="scroll"><table>
+      <tr><th>Silo</th><th class="num">Capacidad</th><th>Estimado hoy</th><th>Último nivel guardado</th><th>Nuevo nivel (kg)</th></tr>
+      {% for s in g.silos %}<tr>
+        <td>{{ s.silo }}</td><td class="num">{{ kg(s.capacidad or 0) }}</td>
+        <td>{% if s.estimado is not none %}<svg width="90" height="10" role="img" aria-label="{{ '%.0f'|format(100 * s.estimado / (s.capacidad or 1)) }}% lleno">
+            <rect width="90" height="10" rx="3" fill="#2a2620"/><rect width="{{ [90 * s.estimado / (s.capacidad or 1), 90]|min }}" height="10" rx="3" fill="{{ '#e2553b' if g.estado == 'alerta' else '#8cc63f' }}"/></svg>
+            {{ kg(s.estimado) }} kg{% else %}<span class="muted">sin datos</span>{% endif %}</td>
+        <td>{% if s.ts %}{{ kg(s.kg) }} kg <span class="muted">{{ hhmm(s.ts)[:11] }}</span>{% else %}<span class="muted">nunca</span>{% endif %}</td>
+        <td>{% if autorizado %}<form method="post" action="/silos/nivel">
+            <input type="hidden" name="granja" value="{{ g.granja }}"><input type="hidden" name="silo" value="{{ s.silo }}">
+            <input type="number" name="kg" min="0" max="{{ s.capacidad or 0 }}" step="any" required aria-label="Nuevo nivel del silo {{ s.silo }} de {{ g.nombre }}, en kg">
+            <button>Guardar</button></form>{% else %}<span class="muted">-</span>{% endif %}</td>
+      </tr>{% endfor %}
+    </table></div></section>
+  {% endfor %}
+  {% set fuera = silos|selectattr('motivo')|rejectattr('silos')|list %}
+  {% if fuera %}<h2>Fuera de la previsión</h2>
+  <table><tr><th>Granja</th><th>Motivo</th></tr>
+    {% for g in fuera %}<tr><td>{{ g.granja }} {{ g.nombre }}</td><td class="muted">{{ g.motivo }}</td></tr>{% endfor %}</table>{% endif %}
+  {% if not silos %}<p class="muted">Sin snapshot de Brain todavía.</p>{% endif %}
+  <h2>Pre-órdenes</h2>
+  <div class="scroll"><table>
+    <tr><th>Preparada</th><th>Granja</th><th class="num">Kilos</th><th>Pienso</th><th>Estado</th><th>Entrega</th></tr>
+    {% for p in preordenes %}<tr><td class="muted">{{ hhmm(p.ts)[:11] }}</td><td>{{ p.granja }}</td>
+      <td class="num">{{ kg(p.kilos) }}</td><td>{{ p.pienso or '-' }}</td>
+      <td class="{{ 'ok' if p.estado == 'aceptada' else '' if p.estado == 'pendiente' else 'muted' }}">{{ p.estado }}</td>
+      <td>{% if p.fecha_entrega %}{{ p.fecha_entrega[6:8] }}/{{ p.fecha_entrega[4:6] }}{% else %}-{% endif %}</td></tr>
+    {% else %}<tr><td colspan="6" class="muted">Ninguna todavía: se preparan cuando una granja entra en alerta.</td></tr>{% endfor %}
+  </table></div>
+  <h2>Avisos al reloj</h2>
+  <table><tr><th>Día</th><th>Granja</th><th>Recordatorio</th></tr>
+    {% for a in alertas %}<tr><td>{{ a.dia }}</td><td>{{ a.granja }}</td>
+      <td>{% if a.reminder_id %}{{ a.reminder_id }}{% else %}<span style="color:var(--straw)">pendiente</span>{% endif %}</td></tr>
+    {% else %}<tr><td colspan="3" class="muted">Ningún aviso enviado todavía.</td></tr>{% endfor %}</table>
 
 {% elif tab == 'brain' %}
   <h2>Programa de pienso: prevista frente a real</h2>
@@ -331,6 +512,7 @@ form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); bo
     <span class="muted">Más recientes primero · se actualiza cada 15 s</span></form>
   <pre>{% for l in logs %}<span class="{{ 'bad' if 'ERROR' in l or 'Traceback' in l else '' }}">{{ l }}</span>
 {% endfor %}</pre>
+{% endif %}
 {% endif %}
 </main></body></html>"""
 

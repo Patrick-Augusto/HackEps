@@ -26,6 +26,19 @@ export type Granja = {
   pedidos_kg: number
   pedidos: number
   avisos: string[]
+  prevision: Prevision
+}
+
+// Pienso en los silos (SDD_PREVISION §9). motivo: null con previsión, "sin datos" o "no elegible: …" sin ella.
+export type Prevision = {
+  kg_dia: number | null
+  estoque: number | null
+  dias_hasta_vacio: number | null
+  plazo: number | null
+  alerta: boolean | null
+  serie_14d: { fecha: string; kg: number }[] | null
+  preorden: { kilos: number; pienso: string } | null
+  motivo: string | null
 }
 
 export type Etapa = {

@@ -14,7 +14,6 @@ CONFIG_KEYS = ("DEVICE_ID", "PUBLIC_ENDPOINT_URL", "LOCAL_PORT")
 FIRMWARE_ALLOWED = {
     "watch_chatbot/watch_ui.cpp", "watch_chatbot/watch_app.cpp", "watch_chatbot/watch_app.h",
     "watch_chatbot/watch_fonts.h", "watch_chatbot/watch_chatbot.ino", "watch_chatbot/watch_ota.cpp",
-    "watch_chatbot/watch_network.cpp",  # S15.5 Wi-Fi fix, BLUEPRINT §6
 }
 
 
@@ -48,7 +47,7 @@ def i4():
 
 
 def i5():
-    r = run(sys.executable, "-m", "compileall", "-q", "PedidoPienso", "Recordatorios", "tests", "tools")
+    r = run(sys.executable, "-m", "compileall", "-q", "PedidoPienso", "Recordatorios", "tests", "tools", "prevision.py")
     return r.returncode == 0, r.stdout[-2000:]
 
 

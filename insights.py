@@ -75,29 +75,44 @@ def calor(dias):
 
 def pedidos_reloj(granja=None, db=None):
     """Pedidos creados desde el reloj, del log de turnos (Brain no permite listarlos). Mas recientes primero.
-    Solo turnos finales (delete_conversation=1): el fallo parcial deja la conversacion abierta y repetiria ids."""
-    out = []
+    Solo turnos finales (delete_conversation=1): el fallo parcial deja la conversacion abierta y repetiria ids.
+    Sin repetir pedido_id (el reintento "Creados: ..." y el anuncio final traen los mismos). "entregas": por
+    pedido creado (solo Pedido[:len(Creados)]), {"pedido_id", "granja", "fecha_entrega" YYYYMMDD, "silos": {silo: kg}}."""
+    out, vistos = [], set()
     for t in _rows("SELECT ts, reply, state_json FROM turns WHERE delete_conversation = 1 AND state_json LIKE '%\"Creados\"%' ORDER BY ts DESC", db=db):
         parms = (json.loads(t["state_json"] or "{}") or {}).get("ModelParms") or {}
-        creados = parms.get("Creados") or []
+        creados = [c for c in parms.get("Creados") or [] if str(c.get("pedido_id")) not in vistos]
         if not creados or not t["reply"]:
             continue
         pedido = parms.get("Pedido") or [{}]
+        nuevos = [(c, p) for c, p in zip(parms["Creados"], pedido) if c in creados]
         g = (pedido[0] or {}).get("Granja", "-")
         if granja and g != granja:
             continue
+        vistos.update(str(c.get("pedido_id")) for c in creados)
+        entregas = [{"pedido_id": c.get("pedido_id"), "granja": (p or {}).get("Granja", g),
+                     "fecha_entrega": str((p or {}).get("FechaPedido") or ""), "silos": _kg_por_silo(p)}
+                    for c, p in nuevos]
         out.append({"ts": t["ts"], "ids": ", ".join(str(c.get("pedido_id")) for c in creados),
                     "kilos": sum(float(c.get("kilos_totales") or 0) for c in creados), "granja": g,
                     "piensos": sorted({l.get("Pienso") for p in pedido for l in (p or {}).get("Lineas") or []} - {None}),
-                    "reply": t["reply"]})
+                    "reply": t["reply"], "entregas": entregas})
     return out
+
+
+def _kg_por_silo(pedido):
+    silos = {}
+    for l in (pedido or {}).get("Lineas") or []:
+        for parte in l.get("LineasPienso") or []:
+            silos[str(parte.get("Silo"))] = silos.get(str(parte.get("Silo")), 0.0) + float(parte.get("Kilos") or 0)
+    return silos
 
 
 def fecha_corta(ts):
     return datetime.fromtimestamp(ts).strftime("%d/%m %H:%M")
 
 
-def granjas(db=None, granja=None):
+def granjas(db=None, granja=None, hoy=None):
     """Snapshot de Brain en SQLite (colector) cruzado con clima y pedidos del reloj: un dict por granja.
 
     Lo usan el panel interno y el del granjero; la pagina no llama a Brain en cada visita."""
@@ -105,14 +120,14 @@ def granjas(db=None, granja=None):
     where, args = (" WHERE granja = ?", (granja,)) if granja else ("", ())
     lots, prog = _rows("SELECT * FROM lots" + where, args, db), _rows("SELECT * FROM program" + where, args, db)
     silos = _rows("SELECT * FROM silos" + where, args, db)
-    out = []
+    todos, out = pedidos_reloj(granja, db), []  # una lectura de turns para todas las granjas
     for f in _rows("SELECT * FROM farms" + where + " ORDER BY granja", args, db):
         g = f["granja"]
         p_rows = [p for p in prog if p["granja"] == g]
         info = lote([{"Lote": l["lote"], "Cantidad": l["cantidad"], "Estado": bool(l["activo"]),
                       "FechaEntrada": l["fecha_entrada"]} for l in lots if l["granja"] == g],
                     [{"Etapa": p["etapa"], "Pienso": p["pienso"], "Prevista": p["prevista"], "Real": p["real"]}
-                     for p in p_rows])
+                     for p in p_rows], hoy)
         real = sum(p["real"] or 0 for p in p_rows)
         dias = clima(f["localidad"], db)
         caliente = calor(dias)
@@ -120,7 +135,7 @@ def granjas(db=None, granja=None):
                  (["Consumo sin lote activo"] if real and not info else []) + \
                  (["Calor {:.0f} °C el {}".format(caliente["tmax"], caliente["fecha"][8:] + "/" + caliente["fecha"][5:7])]
                   if caliente else [])
-        pedidos = pedidos_reloj(g, db)
+        pedidos = [p for p in todos if p["granja"] == g]
         out.append(dict(f, info=info, clima=dias, pedidos=pedidos, pedido=pedidos[0] if pedidos else None, avisos=avisos,
                         programa=p_rows, silos=[s for s in silos if s["granja"] == g]))
     return out

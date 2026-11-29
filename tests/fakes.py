@@ -21,8 +21,11 @@ def load_snapshot():
         return json.load(fh)
 
 
-def fake_pp_api(data=None, fail=()):
-    """fail: nombres de helpers que lanzan error 500. api["calls"] registra cada llamada."""
+def fake_pp_api(data=None, fail=(), preorden=None):
+    """fail: nombres de helpers que lanzan error 500. api["calls"] registra cada llamada.
+
+    preorden: dict de preorden_pendiente() (§8 SDD_PREVISION); activa preorden_pendiente/preorden_marcar.
+    api["marcadas"] registra cada (id, estado, pedido_id, granja); tras marcar, ya no queda pendiente."""
     data = copy.deepcopy(data or load_snapshot())
     calls = []
     created = []
@@ -64,11 +67,26 @@ def fake_pp_api(data=None, fail=()):
         created.append(pedido)
         return {"pedido": pedido}
 
+    marcadas = []
+    pendiente = [copy.deepcopy(preorden)]
+
+    def preorden_pendiente(granja=None):
+        p = pendiente[0]
+        return copy.deepcopy(p) if p and granja in (None, p["granja"]) else None
+
+    def preorden_marcar(id, estado, pedido_id=None, granja=None):
+        marcadas.append((id, estado, pedido_id, granja))
+        if pendiente[0] and pendiente[0]["id"] == id and estado != "pendiente":
+            pendiente[0] = None
+        return True
+
     helpers = {
         "get_farms": get_farms, "get_farm": get_farm, "get_farm_lots": get_farm_lots,
         "get_farm_silos": get_farm_silos, "get_farm_program": get_farm_program,
         "get_piensos": get_piensos, "create_pedido": create_pedido,
     }
+    if preorden is not None:
+        helpers.update(preorden_pendiente=preorden_pendiente, preorden_marcar=preorden_marcar)
 
     def wrap(name, fn):
         def wrapper(*args, **kwargs):
@@ -82,4 +100,5 @@ def fake_pp_api(data=None, fail=()):
     api["calls"] = calls
     api["created"] = created
     api["data"] = data
+    api["marcadas"] = marcadas
     return api
