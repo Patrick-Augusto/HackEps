@@ -252,6 +252,12 @@ access log do werkzeug em WARNING, `referrer: no-referrer`, a aba "Logs" troca o
 (linhas antigas), `n` dos logs limitado a 1..1000. Sem eco de entrada no HTML.
 Estado da granja no painel = o de `verificar`: "en camino" (com o motivo) quando há pedido a caminho (I9,
 `prevision.en_transito`).
+**Botão "Enviar alerta de prueba"** (só demo, por granja elegível, mesma auth das escritas: `autorizado()` +
+`mismo_origen()`, inclusive o modo sem senha em loopback): `POST /silos/prueba` (campo `granja`) →
+`prevision.disparar_prueba` grava pontos `manual` com ~1 dia de pienso (`kg_dia × 1,0` rateado pela capacidade,
+cada ponto ≤ capacidade), apaga a linha `alerta` de hoje da granja e roda `verificar(solo_granja=…,
+forzar_ventana=True)`: **sobrepõe I7 e a janela 08–21 só aqui**; I9 continua bloqueando. Reusa a pré-ordem pendente.
+A página mostra "Alerta enviada a <granja>: <resumo>. Mira el reloj." ou o motivo; nada do formulário é ecoado.
 
 **BI (`/granja/api/bi` + React):** campo `prevision` por granja `{kg_dia, estoque, dias_hasta_vacio,
 plazo, alerta, serie_14d: [{fecha, kg}], preorden: {kilos, pienso} | null, motivo}` (lista fechada, I8; sempre as
@@ -394,6 +400,7 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 | 29/11 | §8–9 | Menores: si el usuario nombra una granja, se ofrece SU pre-orden (`preorden_pendiente(granja=…)`); `alerta` del BI falsa con `en_transito`; `requests.ConnectionError` tras enviar = timeout (se mira `list_reminders` antes de borrar la reserva) | QA |
 | 29/11 | §9 | BI: `cabe`/`puede_pedir` restan los kg de pedidos del reloj aún no entregados y cuentan solo silos del pienso actual (engorde: todos; madres: los del programa); `insights.granjas` lee `turns` una vez y agrupa por granja | Revisión, ítem 5 |
 | 29/11 | §7–8 | Confirmar a pré-ordem pela alarme com os botões: texto do recordatorio traz o resumo e "BOOT confirma, PWR rechaza." (≤ 120); `POST /watch/preorden` no `serve.py` (token `HACKEPS_WATCH_TOKEN`, fail closed, idempotente, linha em `turns`, LED ORDER); firmware: 2× BOOT em 10 s confirma, PWR rechaça, token em `preorden_secret.h` (gitignored); I3 ganha `watch_network.cpp`, `watch_runtime.cpp`, `watch_audio.cpp` (decisão do dono do desafio, BLUEPRINT §6) | Pedido do time: confirmar na própria alarme, sem abrir o agente por voz; a regra do desafio (confirmar depois do resumo) fica com os dois BOOT |
+| 29/11 | §7–9 | Botão "Enviar alerta de prueba" (`POST /silos/prueba`, `prevision.disparar_prueba`): deixa a granja com ~1 dia de pienso, apaga a `alerta` de hoje e roda `verificar(solo_granja, forzar_ventana=True)`; **override de demo de I7 e da janela 08–21**, I9 segue valendo; `ultimos_puntos` desempata `ts` igual por `rowid` (o último gravado vence); `prevision.resumen(lineas)` sai de `_texto` para o painel | Pedido do time: disparar a alerta de pré-ordem na demo sem esperar o dia seguinte nem a janela |
 
 ## 13. Riscos
 
