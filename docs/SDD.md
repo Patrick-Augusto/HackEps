@@ -431,11 +431,12 @@ REM listar/cancelar → PP 6 data de entrega → PP 1 consultas → PP 4 secund�
 | Brain devolve 403 em chamadas diretas fora do fluxo (visto em 2026-11-28 sem endpoint registrado) | Rodar `fixtures.py` **no servidor da demo** logo após o `app.py` registrar; se continuar 403, branch descartável `debug/dump` cujo `handle_info_state` imprime os dados no log (nunca mergeada). Precisa ser **antes** do gate M3. |
 | `python app.py` em outro notebook sequestra o relógio | §3: só o servidor da demo roda com URL viva; `POST /register` no pré-voo. |
 | ~6 chamadas sequenciais ao Brain por turno (timeout 30 s cada) | Cache de `get_piensos`/`get_farms` + não revalidar em CAPTURE sem mudança (§5.2). |
-| Falha do LLM/transporte (`call_llm_json` lança antes do agente) | `app.py` devolve 500 e não pode ser mudado → fora do nosso escopo; só falhas dos helpers do Brain viram mensagem curta. |
+| Falha do LLM/transporte (`call_llm_json` lança antes do agente) | `serve.py` captura a exceção, registra `llm_error` em `turns` e devolve `{}` (sem `ModelParms`): estado preservado , sem 500 nem host. Leituras do Brain têm cache de 30 s no `serve.py`. |
 | Firmware fora do escopo permitido no relógio antes do M3 (ex.: OTA com rollback automático) | Firmware original no relógio até o M3; mudanças de firmware só em branch própria e com REG-07 (BLUEPRINT S15/S15.5). |
 | Fuso do notebook ≠ Madrid | D cria lembrete para +2 min no M1 e confirma que toca na hora certa. |
 | Celular sem dados / hotspot desligado | Relógio sem rede: checar hotspot `HackEPS4` antes de cada rodada. |
 | Código novo não carregado | Sempre reiniciar `app.py` após `git pull` (sem reloader). |
+| `/agent` público sem autenticação (Brain não envia token/header identificador; os `X-Brain-*` são só saída nossa) | Risco aceito: bloquear quebraria a demo. Quem souber a URL do ngrok pode forjar `previous_state` e criar pedidos. Mitigação parcial: URL não divulgada; `/register` só aceita localhost sem `X-Forwarded-For` (`serve.py`). |
 | Pedidos de teste poluem o Brain | Inevitável; D anota `pedido_id` criados no QA_PLAN. |
 
 ---
