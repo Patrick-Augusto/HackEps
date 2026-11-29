@@ -282,6 +282,7 @@ void uiPill(const String& text, uint16_t bg, uint16_t fg) {
 // Firmware status strings say what broke; the band says what to do about it.
 String uiFriendlyStatus(const String& s) {
   if (s.startsWith("Audio corto")) return "Muy corto: habla más tiempo";
+  if (s.startsWith("WiFi no conectada")) return "Sin WiFi: espera y repite";
   if (s.startsWith("Error SD")) return "Fallo de tarjeta: reinicia";
   if (s.startsWith("Sin respuesta")) return "Sin respuesta: BOOT y repite";
   if (s.indexOf("BOOT reintenta") >= 0) return "No se envió: BOOT y repite";

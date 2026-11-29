@@ -1,7 +1,9 @@
 import copy
 import math
+import re
 
 import insights
+from asr import es_ruido
 from PedidoPienso.pp_matching import norm, resolve
 from PedidoPienso.pp_rules import (
     KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, default_pedido, flatten_lines, fmt_kg, resumen, validate_pedido,
@@ -16,6 +18,22 @@ ACCEPT_HINTS = ("lo que falta", "lo que haga falta", "sugier", "propon", "propue
                 "preparal", "hazlo", "recomiend", "lo que digas", "lo que veas")
 YES_FIRST = {"si", "vale", "ok", "venga", "perfecto", "dale", "adelante", "claro"}
 QUESTION_FIRST = {"que", "cual", "cuanto", "cuantos", "cuanta", "como", "donde", "cuando"}
+# Confirmar crea un pedido real: solo un "sí" claro, nunca "me va bien" aunque el LLM lo lea como PP_CREATE.
+CONFIRM_FIRST = YES_FIRST | {"confirmo", "confirma", "correcto"}
+# Peticiones de otro agente: se reconoce sin el LLM.
+OTRO_AGENTE = re.compile(r"\b(recuerdame|recordatorio|recordar|alarma|avisame|despiertame|temporizador)\b")
+MENOS = re.compile(r"\bmenos (de )?\d")
+
+
+def _es_si(texto):
+    palabras = texto.split()
+    return bool(palabras) and palabras[0] in CONFIRM_FIRST and "no" not in palabras
+
+
+def _esencia(pedidos):
+    """Lo que el usuario ve del pedido: granja y (pienso, kilos, silo). Para saber si una frase lo cambió."""
+    return sorted((p.get("Granja"), l.get("Pienso"), lp.get("Kilos"), lp.get("Silo"))
+                  for p in pedidos for l in p.get("Lineas") or [] for lp in l.get("LineasPienso") or [])
 
 
 def _acepta(original, ofrecida):
@@ -47,6 +65,7 @@ class PedidoPiensoAgent:
         "PP_INFO_LIMITES",
         "PP_INFO_LOTE",
         "PP_INFO_HISTORIAL",
+        "PP_OTRO_AGENTE",
     }
     VALID_STATES = {
         "PP_WAITING_REQUEST",
@@ -60,6 +79,7 @@ class PedidoPiensoAgent:
         "PP_INFO_LIMITES",
         "PP_INFO_LOTE",
         "PP_INFO_HISTORIAL",
+        "PP_OTRO_AGENTE",
         "PP_EXIT",
     }
 
@@ -172,6 +192,17 @@ class PedidoPiensoAgent:
         prev_pedidos = self._normalize_pedidos(prev.get("Pedido"))
         llm = self.chatGPTResponse
         texto = norm(self.userMessageText)
+        confirmando = prev.get("Estado") == "PP_CONFIRM" and prev.get("Validado") == "Si"
+
+        if es_ruido(self.userMessageText):
+            # Silencio o alucinación del reconocimiento de voz: no se toca nada y se pide repetir.
+            self.chatGPTResponse = copy.deepcopy(self.prevState)
+            self._set_state(prev.get("Estado") or "PP_WAITING_REQUEST", prev.get("Validado") or "No")
+            if confirmando:
+                self.set_message("No te he oído bien. ¿Confirmo el pedido? Di sí o no.", "No te he oído. ¿Confirmo? Di sí o no.")
+            else:
+                self.set_message("No te he oído bien. Repítelo, por favor.", "No te he oído bien. Repítelo.")
+            return
 
         if not isinstance(llm, dict) or not isinstance(llm.get("ModelParms"), dict):
             self.chatGPTResponse = copy.deepcopy(self.prevState)
@@ -196,6 +227,10 @@ class PedidoPiensoAgent:
             self._set_state("PP_EXIT")
             return
 
+        if OTRO_AGENTE.search(texto):
+            propuesto = "PP_OTRO_AGENTE"
+            self._set_state(propuesto)
+
         if propuesto in self.INFO_STATES:
             if not pedidos:
                 self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
@@ -203,8 +238,7 @@ class PedidoPiensoAgent:
                 self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
 
-        confirmando = prev.get("Estado") == "PP_CONFIRM" and prev.get("Validado") == "Si"
-        if confirmando and (texto in YES_WORDS or propuesto == "PP_CREATE"):
+        if confirmando and (texto in YES_WORDS or (propuesto == "PP_CREATE" and _es_si(texto))):
             # Se crea lo que el usuario vio en el resumen, no la reemision del LLM.
             self._validate_and_route(prev_pedidos, crear=True)
             # ponytail: los ya creados solo sobreviven al reintento del "sí"; si el usuario cambia el pedido
@@ -215,6 +249,23 @@ class PedidoPiensoAgent:
             self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
             self._set_state("PP_CAPTURE")
             self.set_message("De acuerdo. ¿Qué quieres cambiar?", "¿Qué quieres cambiar?")
+            return
+        if confirmando and (not pedidos or _esencia(pedidos) == _esencia(prev_pedidos)):
+            # Ni sí, ni no, ni un cambio: se vuelve a preguntar, diciendo qué hace falta.
+            self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
+            self._set_state("PP_CONFIRM", "Si")
+            self.set_message("No te he entendido. ¿Confirmo el pedido? Di sí o no.", "¿Confirmo el pedido? Di sí o no.")
+            return
+
+        if MENOS.search(texto) and pedidos:
+            # "menos cinco mil kilos": el LLM se queda con 5000 y pierde el signo. Se preguntan los kilos.
+            for p in pedidos:
+                for linea in p.get("Lineas") or []:
+                    for lp in linea.get("LineasPienso") or []:
+                        lp["Kilos"] = ""
+            self.chatGPTResponse["ModelParms"]["Pedido"] = pedidos
+            self._set_state("PP_CAPTURE")
+            self.set_message("Los kilos tienen que ser un número mayor que cero. ¿Cuántos kilos?", "¿Cuántos kilos?")
             return
 
         if not pedidos:
@@ -262,6 +313,8 @@ class PedidoPiensoAgent:
         self.set_message(texto, voz)
 
     def processResponse(self):
+        if es_ruido(self.userMessageText):
+            return  # validateResponse ya pidió repetir; nada que ejecutar
         parms = self.chatGPTResponse["ModelParms"]
         estado = parms.get("Estado")
         if estado in self.EXIT_STATES:
@@ -331,6 +384,15 @@ class PedidoPiensoAgent:
             self.set_message("Granjas:\n" + _cinco(["{} {}".format(f["Granja"], f.get("Nombre", "")) for f in farms], "\n"),
                              "Te muestro las granjas en pantalla.")
             return
+        if estado == "PP_OTRO_AGENTE":
+            seguir = "\nSi no, sigo con el pedido." if pedidos else ""
+            if OTRO_AGENTE.search(norm(self.userMessageText)):
+                self.set_message("Eso es un recordatorio. Di «salir» y elige Recordatorios." + seguir,
+                                 "Eso es un recordatorio. Di salir y elige Recordatorios.")
+            else:
+                self.set_message("Solo puedo ayudarte con pedidos de pienso y los datos de tus granjas." + seguir,
+                                 "Solo puedo ayudarte con pedidos de pienso.")
+            return
         if estado == "PP_INFO_PEDIDO" and not pedidos:
             estado = "PP_INFO_HISTORIAL"  # "¿tengo algún pedido?" sin pedido en curso: los ya hechos
         if estado == "PP_INFO_HISTORIAL":
@@ -371,13 +433,15 @@ class PedidoPiensoAgent:
         program = self.brain_api["get_farm_program"](granja).get("program") or {}
         rows = program.get("rows") or []
         if str(program.get("program_type")).upper() == "MADRES":
-            texto = "Programa {}: ".format(granja) + _cinco(
-                ["silo {} {}".format(r["Silo"], r["Pienso"]) for r in rows])
+            texto = "Granja {}: cada silo lleva su pienso.\n".format(granja) + _cinco(
+                ["Silo {}: {}".format(r["Silo"], r["Pienso"]) for r in rows], "\n")
         else:
-            texto = "Programa {}: ".format(granja) + _cinco(
-                ["E{} {} {}/{} kg".format(r["Etapa"], r["Pienso"], fmt_kg(r["Real"]), fmt_kg(r["Prevista"]))
-                 for r in rows])
-        self.set_message(texto, "Te muestro el programa en pantalla.")
+            actual = max([int(float(r["Etapa"])) for r in rows if float(r["Real"] or 0) > 0] or [None], key=lambda e: e or 0)
+            texto = "Granja {}, pienso por etapa:\n".format(granja) + _cinco(
+                ["Etapa {} {}: {} de {} kg{}".format(int(float(r["Etapa"])), r["Pienso"], fmt_kg(r["Real"]), fmt_kg(r["Prevista"]),
+                                                    " (ahora)" if int(float(r["Etapa"])) == actual else "")
+                 for r in rows], "\n")
+        self.set_message(texto, "Te muestro los piensos de la granja en pantalla.")
 
     def _info_historial(self, granja_txt, en_curso):
         """Pedidos ya hechos: Brain no los lista, salen del log de turnos del UNO Q (solo los del reloj)."""

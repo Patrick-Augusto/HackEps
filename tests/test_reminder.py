@@ -67,6 +67,14 @@ class ReminderValidationTest(unittest.TestCase):
             self.assertEqual(estado(r), "REM_CAPTURE", (fecha, hora))
         self.assertEqual(self.brain.created, [])
 
+    def test_asr_hallucination_changes_nothing(self):
+        r = turn(self.brain, None, "Avísame mañana a las 10", "REM_CAPTURE", fecha=self.fecha, hora="10:00")
+        self.assertEqual(estado(r), "REM_CONFIRM")
+        r2 = turn(self.brain, r["agent_state"], "Gracias, señor presidente.", "REM_CREATE", fecha=self.fecha, hora="10:00")
+        self.assertEqual(estado(r2), "REM_CONFIRM")
+        self.assertEqual(r2["reply"], "No te he oído bien. ¿Lo creo? Di sí o no.")
+        self.assertEqual(self.brain.created, [])
+
     def test_missing_hour_asks_for_it(self):
         r = turn(self.brain, None, "recuerdame mañana", "REM_CREATE", fecha=self.fecha)
         self.assertEqual(estado(r), "REM_CAPTURE")

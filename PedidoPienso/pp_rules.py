@@ -259,8 +259,11 @@ def _validate(pedidos, pedido, api, ahora, state):
             return _problem("MISSING", "Pienso", *_pregunta_pienso(state["info"]))
         r = resolve(texto, candidatos_pienso)
         if r["status"] == "none":
-            return _problem("PIENSO_NOT_FOUND", "Pienso", "No encuentro el pienso '{}'. ¿Cuál es?".format(texto),
-                            "No encuentro ese pienso. ¿Cuál es?")
+            # Se quita de la línea (los kilos se quedan): si no, la frase siguiente vuelve a tropezar con él.
+            linea["Pienso"] = ""
+            pregunta, voz = _pregunta_pienso(state["info"])
+            return _problem("PIENSO_NOT_FOUND", "Pienso", "No hay ningún pienso '{}'.\n{}".format(texto, pregunta),
+                            "No hay ese pienso. " + voz)
         if r["status"] == "choice":
             return _choice("Pienso", "¿Qué pienso?", r["opciones"], "Hay varios piensos parecidos. ¿Cuál quieres?")
         code = r["value"]

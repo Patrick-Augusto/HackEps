@@ -1,6 +1,9 @@
+import copy
 import re
 import unicodedata
 from datetime import datetime
+
+from asr import es_ruido
 
 
 DATE_FORMATS = ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%y", "%d/%m/%y")
@@ -145,6 +148,13 @@ class ReminderAgent:
     # ---------------------------------------------------------------- contract
 
     def validateResponse(self):
+        if es_ruido(self.userMessageText):
+            # Silencio o alucinación del reconocimiento de voz: la conversación se queda donde estaba.
+            self.chatGPTResponse = copy.deepcopy(self.prevState)
+            confirming = self.previous_parms().get("Estado") == "REM_CONFIRM"
+            self.set_message("No te he oído bien. ¿Lo creo? Di sí o no." if confirming else "No te he oído bien. Repítelo, por favor.",
+                             "No te he oído bien. Repítelo.")
+            return
         llm = self.chatGPTResponse if isinstance(self.chatGPTResponse, dict) else {}
         llm_parms = llm.get("ModelParms") if isinstance(llm.get("ModelParms"), dict) else {}
         prev_parms = self.previous_parms()
@@ -251,6 +261,8 @@ class ReminderAgent:
         }
 
     def processResponse(self):
+        if es_ruido(self.userMessageText):
+            return  # validateResponse ya pidió repetir; nada que ejecutar
         parms = self.chatGPTResponse["ModelParms"]
         estado = parms["Estado"]
 
