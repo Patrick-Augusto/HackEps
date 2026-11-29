@@ -296,7 +296,9 @@ class ReminderAgent:
             return
 
         try:
-            created = self.createReminder(reminder, validation["scheduled_at"])
+            # A resent "sí" (watch timeout) or a retry after an ambiguous Brain answer must not ring twice.
+            created = self.find_same_active(reminder, validation["scheduled_at"]) \
+                or self.createReminder(reminder, validation["scheduled_at"])
         except Exception:
             if self.logger:
                 self.logger.exception("[Recordatorios] create_reminder fallo")
@@ -305,7 +307,7 @@ class ReminderAgent:
             self.set_message("No he podido crearlo. ¿Lo intento otra vez?", "No he podido crearlo.")
             return
 
-        reminder["ReminderId"] = str(created.get("reminder_id") or "")
+        reminder["ReminderId"] = str(created["reminder_id"])
         self.set_message(f"Creado para el {format_when(validation['moment'])}.", "Recordatorio creado.")
         if self.should_end_conversation_after_create(created):
             self.end_conversation()
@@ -317,10 +319,27 @@ class ReminderAgent:
             tone=reminder["Tono"],
         )
         created = (result or {}).get("reminder")
-        if not isinstance(created, dict) or not created.get("reminder_id"):
+        if not isinstance(created, dict) or created.get("reminder_id") is None:
             raise ValueError(f"Respuesta inesperada de create_reminder: {result}")
         self.log("creado %s para %s", created.get("reminder_id"), scheduled_at)
         return created
+
+    def find_same_active(self, reminder, scheduled_at):
+        """Active reminder with the same minute and text, or None. A failed lookup never blocks creating."""
+        try:
+            result = self.brain_api["list_reminders"](include_closed=False, limit=50)
+        except Exception:
+            if self.logger:
+                self.logger.exception("[Recordatorios] list_reminders fallo antes de crear")
+            return None
+        minute = str(scheduled_at).replace("T", " ")[:16]
+        for item in (result or {}).get("reminders") or []:
+            if (isinstance(item, dict) and item.get("reminder_id") is not None
+                    and str(item.get("scheduled_at") or "").replace("T", " ")[:16] == minute
+                    and str(item.get("text") or "") == reminder["Texto"]):
+                self.log("ya existe %s para %s, no se duplica", item["reminder_id"], scheduled_at)
+                return item
+        return None
 
     def fetch_active_reminders(self):
         result = self.brain_api["list_reminders"](include_closed=False, limit=LIST_LIMIT)

@@ -102,7 +102,13 @@ def validate_pedido(pedidos, brain_api, ahora=None):
             "No puedo consultar los datos ahora ({}). Inténtalo de nuevo.".format(exc.args[0] or "error"),
             "No puedo consultar los datos ahora. Inténtalo de nuevo.",
         )
-    pedidos_div = dividir_pedido(pedido) if problem is None else [pedido]
+    pedidos_div = [pedido]
+    if problem is None:
+        pedidos_div = dividir_pedido(pedido)
+        if len(pedidos_div) > 1:
+            problem = _validar_trozos(pedidos_div, brain_api, ahora or datetime.now())
+            if problem:
+                pedidos_div = [pedido]
     return {"ok": problem is None, "pedido": pedido, "problem": problem, "info": state["info"], "pedidos": pedidos_div}
 
 
@@ -392,8 +398,8 @@ def _validate(pedidos, pedido, api, ahora, state):
                         "El total es {} kg. El mínimo son 5000 kg. Añade kilos.".format(fmt_kg(total))
                         + _rango(state["info"]),
                         "El pedido no llega al mínimo de cinco mil kilos.")
-    # > 27000 kg no se rechaza: validate_pedido lo divide (regla opcional 2). Capacidad y etapas ya se han
-    # comprobado sobre el total, asi que cada trozo tambien las cumple.
+    # > 27000 kg no se rechaza: validate_pedido lo divide (regla opcional 2) y valida cada trozo por separado,
+    # porque un trozo sin los kilos de la etapa anterior puede no llegar al minimo de etapa.
 
     # Mismo pienso + silo -> una sola linea (los trozos de un pedido dividido vuelven juntos del LLM)
     juntas = {}
@@ -403,6 +409,22 @@ def _validate(pedidos, pedido, api, ahora, state):
                         for p, por in juntas.items()]
     pedido["FechaPedido"] = fecha_entrega(ahora, pedido.get("FechaPedido"))
     pedido["Observaciones"] = str(pedido.get("Observaciones") or "")
+    return None
+
+
+def _validar_trozos(trozos, api, ahora):
+    """Regla opcional 2: cada pedido generado cumple por si solo las reglas obligatorias."""
+    for n, trozo in enumerate(trozos, 1):
+        try:
+            problem = _validate([trozo], copy.deepcopy(trozo), api, ahora, {"info": None})
+        except BrainError:
+            problem = _problem("BRAIN_ERROR", "", "No puedo consultar los datos ahora. Inténtalo de nuevo.")
+        if problem:
+            return _problem(
+                "SPLIT_INVALID", "Kilos",
+                "Pasa de 27000 kg y al dividirlo el pedido {} no cumple: {} Pide como máximo 27000 kg.".format(
+                    n, problem["text"]),
+                "Al dividir el pedido una parte no cumple las reglas. Pide como máximo veintisiete mil kilos.")
     return None
 
 

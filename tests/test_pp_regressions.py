@@ -33,9 +33,9 @@ class ConfirmAmendmentTest(unittest.TestCase):
 class PartialFailureCreadosTest(unittest.TestCase):
     def test_creados_survive_reask_and_no_duplicates(self):
         data = load_snapshot()
-        for s in data["silos"]["0001"]:
+        for s in data["silos"]["0006"]:
             s["Capacidad"] = 40000
-        dos = pedido("0001", ("CC-31", [(30000, 1)]), ("CC-41", [(30000, 2)]))
+        dos = pedido("0006", ("CM-40", [(30000, 5), (30000, 6)]))  # trozos validos por si solos (regla opcional 2)
         confirm, _ = turn("x", llm("PP_CAPTURE", dos), api=fake_pp_api(data))
         n = len(confirm["agent_state"]["ModelParms"]["Pedido"])
         self.assertGreater(n, 1)
