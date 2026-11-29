@@ -94,6 +94,15 @@ class LocalOnlyTest(unittest.TestCase):
             self.assertEqual(r.status_code, 303)
             v.assert_called_once()
 
+    def test_loopback_bind_but_remote_or_proxied_request_stays_closed(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "127.0.0.1"}):
+            os.environ.pop("HACKEPS_DASH_TOKEN", None)
+            with mock.patch("tools.unoq.dashboard.prevision.verificar") as v:
+                c = dashboard.dash.test_client()
+                self.assertEqual(c.post("/silos/verificar", environ_base={"REMOTE_ADDR": "10.86.210.50"}).status_code, 403)
+                self.assertEqual(c.post("/silos/verificar", headers={"X-Forwarded-For": "1.2.3.4"}).status_code, 403)
+            v.assert_not_called()
+
     def test_lan_without_token_keeps_writes_closed(self):
         with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "0.0.0.0"}):
             os.environ.pop("HACKEPS_DASH_TOKEN", None)

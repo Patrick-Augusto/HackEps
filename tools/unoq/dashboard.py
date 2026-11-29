@@ -51,8 +51,12 @@ def token_ok(value):
 def solo_local():
     """No token and bound to loopback: only someone on the board itself (or through `adb forward`) reaches the
     panel, so it runs without a password, writes included. On 0.0.0.0 without a token, writes stay closed."""
-    return not os.environ.get("HACKEPS_DASH_TOKEN") and os.environ.get("HACKEPS_DASH_HOST", "0.0.0.0") in (
-        "127.0.0.1", "localhost", "::1")
+    if os.environ.get("HACKEPS_DASH_TOKEN") or os.environ.get("HACKEPS_DASH_HOST", "0.0.0.0") not in (
+            "127.0.0.1", "localhost", "::1"):
+        return False
+    # The bind address alone is not proof: the request itself must come from the board, not through a proxy/tunnel.
+    proxied = any(request.headers.get(h) for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+    return request.remote_addr in ("127.0.0.1", "::1") and not proxied
 
 
 def autorizado():
