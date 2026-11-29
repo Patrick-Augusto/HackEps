@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Bar, BarChart, CartesianGrid, LabelList, XAxis, YAxis } from 'recharts'
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, LabelList, ReferenceLine, XAxis, YAxis } from 'recharts'
 
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -23,6 +23,17 @@ const fecha = (iso: string) => new Date(iso + 'T12:00').toLocaleDateString('es-E
 const dia = (iso: string, hoy: string) =>
   iso === hoy ? 'Hoy' : new Date(iso + 'T12:00').toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric' })
 const cap = (s: string) => s.charAt(0) + s.slice(1).toLowerCase()
+const masDias = (iso: string, n: number) => {
+  const d = new Date(iso + 'T12:00')
+  d.setDate(d.getDate() + n)
+  return d.toISOString().slice(0, 10)
+}
+const semana = (iso: string) => new Date(iso + 'T12:00').toLocaleDateString('es-ES', { weekday: 'long' })
+// Día en que se vacían los silos, contado como lo diría el granjero: "hoy", "mañana", "el martes".
+const vacio = (hoy: string, dias: number) => {
+  const n = Math.floor(dias)
+  return n <= 0 ? 'hoy' : n === 1 ? 'mañana' : n < 7 ? `el ${semana(masDias(hoy, n))}` : `el ${fecha(masDias(hoy, n))}`
+}
 
 const saludo = () => {
   const h = new Date().getHours()
@@ -37,7 +48,12 @@ function Resumen({ granjas, data }: { granjas: Granja[]; data: BI }) {
   const locs = new Set(granjas.map((g) => g.localidad))
   const calor = data.clima.filter((d) => locs.has(d.localidad) && d.tmax >= data.calor_c).sort((a, b) => b.tmax - a.tmax)[0]
   const revisar = granjas.filter((g) => g.avisos.length)
+  const sinPienso = granjas.filter((g) => g.prevision.alerta).sort((a, b) => a.prevision.dias_hasta_vacio! - b.prevision.dias_hasta_vacio!)
   const frases = [
+    ...sinPienso.map(
+      (g) =>
+        `${g.nombre} se queda sin pienso ${vacio(data.hoy, g.prevision.dias_hasta_vacio!)}; ${g.prevision.preorden ? 'hay un pedido preparado' : 'conviene pedir ya'}.`,
+    ),
     pedibles.length
       ? `Hoy puedes pedir pienso en ${pedibles.length === 1 ? 'una granja' : `${pedibles.length} granjas`}: ${lista(pedibles.map((g) => g.nombre))}.`
       : 'Hoy ninguna granja de engorde admite un pedido completo.',
@@ -150,6 +166,7 @@ export default function App() {
           </Select>
         </div>
         <div className="mt-4 grid gap-6 lg:grid-cols-12">
+          <PiensoSilos className="lg:col-span-12" hoy={data.hoy} granja={actual} />
           <Programa className="lg:col-span-8" data={data} granja={actual} />
           <Silos className="lg:col-span-4" data={data} granja={actual} />
         </div>
@@ -388,6 +405,86 @@ function Programa({ data, granja, className }: { data: BI; granja?: Granja; clas
                 ))}
               </TableBody>
             </Table>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function PiensoSilos({ granja, hoy, className }: { granja?: Granja; hoy: string; className?: string }) {
+  const p = granja?.prevision
+  const serie = p?.serie_14d
+  const aviso = p?.kg_dia != null && p.plazo != null ? Math.round(p.kg_dia * (p.plazo + 1)) : null
+  const llega = p?.plazo != null ? masDias(hoy, p.plazo) : null
+  const config = { kg: { label: 'Pienso en los silos (kg)', color: 'var(--chart-1)' } } satisfies ChartConfig
+  return (
+    <Card className={className}>
+      <CardHeader>
+        <CardTitle className="text-2xl">Pienso en los silos, próximos 14 días</CardTitle>
+        {p && serie && (
+          <CardDescription>
+            Quedan unos {kg(p.estoque)} kg: al ritmo de {kg(p.kg_dia)} kg al día se acaban {vacio(hoy, p.dias_hasta_vacio!)}. Un
+            pedido hecho hoy llegaría {p.plazo === 1 ? 'mañana' : `el ${semana(llega!)}`}.
+          </CardDescription>
+        )}
+      </CardHeader>
+      <CardContent>
+        {!p || !serie ? (
+          <p className="text-muted-foreground">
+            {p?.motivo?.startsWith('no elegible')
+              ? `Esta granja no entra en la previsión: ${p.motivo.replace(/^no elegible:\s*/, '')}.`
+              : 'Aún no hay nivel de silos: lo indica el equipo en el panel.'}
+          </p>
+        ) : (
+          <>
+            {p.alerta && (
+              <p className="mb-4 font-semibold text-oxide">
+                ⚠ Se quedará sin pienso antes de que llegue otro pedido.{' '}
+                {p.preorden
+                  ? `Hay un pedido preparado: ${kg(p.preorden.kilos)} kg de ${p.preorden.pienso}. Abre «Pedido de pienso» en el reloj y di sí.`
+                  : 'Pide pienso hoy desde el reloj.'}
+              </p>
+            )}
+            <ChartContainer config={config} className="aspect-auto h-64">
+              <AreaChart data={serie} margin={{ top: 32, right: 12, left: 0 }}>
+                <CartesianGrid vertical={false} />
+                <XAxis dataKey="fecha" tickLine={false} axisLine={false} tickFormatter={(v: string) => dia(v, hoy)} minTickGap={16} />
+                <YAxis tickLine={false} axisLine={false} tickFormatter={(v: number) => kg(v)} width={56} />
+                <ChartTooltip
+                  content={<ChartTooltipContent labelFormatter={(_, items) => dia(String(items[0]?.payload?.fecha ?? ''), hoy)} />}
+                />
+                <Area
+                  isAnimationActive={false}
+                  dataKey="kg"
+                  type="linear"
+                  stroke="var(--color-kg)"
+                  strokeWidth={2}
+                  fill="var(--color-kg)"
+                  fillOpacity={0.18}
+                />
+                {aviso != null && (
+                  <ReferenceLine
+                    y={aviso}
+                    ifOverflow="extendDomain"
+                    stroke="var(--oxide)"
+                    strokeDasharray="4 4"
+                    label={{ value: `Aviso: ${kg(aviso)} kg`, position: 'insideBottomRight', fill: 'var(--foreground)', fontSize: 12 }}
+                  />
+                )}
+                {llega && (
+                  <ReferenceLine
+                    x={llega}
+                    stroke="var(--muted-foreground)"
+                    strokeDasharray="2 3"
+                    label={{ value: 'Llegaría el pedido', position: 'top', offset: 14, fill: 'var(--muted-foreground)', fontSize: 12 }}
+                  />
+                )}
+              </AreaChart>
+            </ChartContainer>
+            <p className="mt-2 text-sm text-muted-foreground">
+              Estimado con el último nivel que indicó el equipo, lo que llega de los pedidos del reloj y el consumo medio del lote.
+            </p>
           </>
         )}
       </CardContent>
