@@ -49,6 +49,8 @@ def parse_kilos(valor):
     crudo = str(valor).strip()
     # norm() convierte "seis mil" -> "6000" y "6.000" -> "6000", pero borra el signo: negativos aparte
     tokens = [t for t in norm(crudo).split() if t not in ("kg", "kilo", "kilos")]
+    if len(tokens) == 2 and tokens[0] == "menos" and tokens[1].isdigit():
+        return -float(tokens[1])
     if not crudo.startswith("-") and len(tokens) == 1 and tokens[0].isdigit():
         return float(tokens[0])
     try:

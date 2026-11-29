@@ -219,6 +219,9 @@ class PedidoPiensoAgent:
 
         if not pedidos:
             if propuesto in (None, "PP_WAITING_REQUEST") and not prev_pedidos:
+                if prev.get("Estado") == "PP_CAPTURE":
+                    self._validate_and_route(prev_pedidos, crear=False)
+                    return
                 self._set_state("PP_WAITING_REQUEST")
                 if not self.chatGPTResponse["Message_text"]:
                     self.set_message("Puedo preparar un pedido de pienso. ¿Para qué granja?",

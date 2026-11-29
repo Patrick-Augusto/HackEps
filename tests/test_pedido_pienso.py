@@ -54,6 +54,7 @@ class MatchingTest(unittest.TestCase):
         self.assertEqual(parse_kilos("6000 kg"), 6000)
         self.assertEqual(parse_kilos("seis mil"), 6000)
         self.assertLess(parse_kilos("-5000"), 0)
+        self.assertEqual(parse_kilos("menos mil kilos"), -1000)
         self.assertIsNone(parse_kilos(""))
 
 
@@ -208,6 +209,16 @@ class FlowTest(unittest.TestCase):
         out, api = turn("sí", llm("PP_CREATE", VALIDO, validado="Si"))
         self.assertEqual(api["created"], [])
         self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+
+    def test_yes_in_empty_capture_keeps_requesting_farm(self):
+        prev = {
+            "ModelName": "PedidoPienso",
+            "ModelParms": {"Pedido": [], "Estado": "PP_CAPTURE", "Validado": "No"},
+        }
+        out, api = turn("sí", llm("PP_WAITING_REQUEST"), prev=prev)
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+        self.assertIn("¿Para qué granja es el pedido?", out["reply"])
+        self.assertEqual(api["created"], [])
 
     def test_invalid_order_stays_in_capture(self):
         out, api = turn("granja 7", llm("PP_CREATE", pedido("0007", ("CC-31", [(6000, 1)])), validado="Si"))

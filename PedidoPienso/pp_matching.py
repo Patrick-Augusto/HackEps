@@ -98,8 +98,17 @@ def resolve(texto, candidatos):
     """
     descripciones = {c: d or "" for c, d in candidatos}
     etiquetas = {c: "{} - {}".format(c, d) if d else str(c) for c, d in candidatos}
-    tokens = _palabras(texto)
+    texto_tokens = norm(texto).split()
+    tokens = [t for t in texto_tokens if t not in STOPWORDS]
     if not tokens:
+        articulos = [t for t in texto_tokens if t in {"el", "la", "los", "las"}]
+        if articulos:
+            prefijos = [
+                c for c, descripcion in descripciones.items()
+                if norm(descripcion).split()[:len(articulos)] == articulos
+            ]
+            if prefijos:
+                return _result("choice", opciones=[etiquetas[c] for c in prefijos])
         return _result("none")
 
     # 1. Codigo exacto ("CC-31", "cc31", "0009", "2")

@@ -41,6 +41,7 @@ CÓMO RELLENAR EL PEDIDO
 - Varios piensos = varios elementos en "Lineas". Un pienso repartido en varios silos = varios
   elementos en "LineasPienso" de esa línea.
 - Kilos: escribe SOLO el número en dígitos, sin puntos ni unidades ("seis mil" -> "6000").
+  Una cantidad negativa ("menos mil kilos") es "-1000"; no la restes de una sugerencia.
 - Silo: solo el número en dígitos ("silo dos" -> "2").
 - LoteGranja: solo si el usuario lo dice ("lote tres" -> "03" o "3").
 - FechaPedido: solo si el usuario pide una fecha de entrega concreta, en formato YYYYMMDD, usando la
