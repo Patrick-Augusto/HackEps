@@ -83,5 +83,28 @@ class LoginUsabilityTest(unittest.TestCase):
             self.assertNotIn("Token incorrecto", dashboard.dash.test_client().get("/").get_data(as_text=True))
 
 
+class LocalOnlyTest(unittest.TestCase):
+    """Team request: no password when the panel is only reachable from the board (loopback + adb forward)."""
+
+    def test_loopback_without_token_allows_writes(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "127.0.0.1"}):
+            os.environ.pop("HACKEPS_DASH_TOKEN", None)
+            with mock.patch("tools.unoq.dashboard.prevision.verificar", return_value=[]) as v:
+                r = dashboard.dash.test_client().post("/silos/verificar")
+            self.assertEqual(r.status_code, 303)
+            v.assert_called_once()
+
+    def test_lan_without_token_keeps_writes_closed(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "0.0.0.0"}):
+            os.environ.pop("HACKEPS_DASH_TOKEN", None)
+            with mock.patch("tools.unoq.dashboard.prevision.verificar") as v:
+                self.assertEqual(dashboard.dash.test_client().post("/silos/verificar").status_code, 403)
+            v.assert_not_called()
+
+    def test_token_set_still_requires_it_even_on_loopback(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "127.0.0.1", "HACKEPS_DASH_TOKEN": "s3cret"}):
+            self.assertEqual(dashboard.dash.test_client().post("/silos/verificar").status_code, 403)
+
+
 if __name__ == "__main__":
     unittest.main()
