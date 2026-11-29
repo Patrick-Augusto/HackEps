@@ -79,10 +79,7 @@ bool connectWiFi(bool fullScreen) {
     disableWiFiForIdle();
     wifiBackgroundStarted = false;
     if (uiMode == UI_MODE_CHAT) {
-      // Saved network just out of range (hotspot off): stay in the chat, where
-      // maybeAutoConnectConfiguredWifi() retries every WIFI_CONNECT_RETRY_MS.
-      // The network list is only for a watch with no saved network (see above).
-      wifiStatusMessage = "Sin WiFi";
+      startWiFiSelection();
     } else {
       wifiStatusMessage = "No conecta. Revisa clave";
       renderCurrentUi();
