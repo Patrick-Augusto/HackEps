@@ -1072,6 +1072,16 @@ void saveChatHistory() {
     serialized += '\n';
   }
 
+  // NVS strings max out near 4000 bytes: drop oldest lines so the write succeeds.
+  while (serialized.length() >= 3900) {
+    const int firstEnd = serialized.indexOf('\n');
+    if (firstEnd < 0) {
+      serialized = "";
+      break;
+    }
+    serialized.remove(0, firstEnd + 1);
+  }
+
   preferences.begin(CHAT_PREF_NAMESPACE, false);
   preferences.putString(CHAT_PREF_KEY, serialized);
   preferences.end();
@@ -1421,12 +1431,14 @@ String maskedPassword(const String& value) {
 }
 
 void loadWiFiCredentials() {
-  const String firmwareSignature = ESP.getSketchMD5();
+  // Keyed on the compiled-in defaults (not the sketch MD5) so an OTA with the
+  // same defaults keeps the network chosen on the watch.
+  const String firmwareSignature = String(DEFAULT_WIFI_SSID) + "\n" + DEFAULT_WIFI_PASS;
 
   preferences.begin(WIFI_PREF_NAMESPACE, false);
   const String savedFirmwareSignature = preferences.getString(WIFI_PREF_FIRMWARE_KEY, "");
-  if (firmwareSignature.length() > 0 && firmwareSignature != savedFirmwareSignature) {
-    // A newly uploaded sketch must use the Wi-Fi values compiled into it.
+  if (firmwareSignature != savedFirmwareSignature) {
+    // A sketch with new compiled-in Wi-Fi values must use them.
     preferences.putString(WIFI_PREF_SSID_KEY, DEFAULT_WIFI_SSID);
     preferences.putString(WIFI_PREF_PASS_KEY, DEFAULT_WIFI_PASS);
     preferences.putString(WIFI_PREF_FIRMWARE_KEY, firmwareSignature);
@@ -1656,6 +1668,11 @@ void renderCurrentUi() {
 }
 
 void startWiFiSelection() {
+  // Called from the upload task on connect failure: never touch the UI there.
+  if (uiMode == UI_MODE_CHAT && configuredWifiSsid.length() > 0 && appState != STATE_IDLE) {
+    wifiStatusMessage = "Sin WiFi";
+    return;
+  }
   uiMode = UI_MODE_WIFI_LIST;
   wifiSelectedNetworkIndex = -1;
   wifiPasswordInput = configuredWifiPass;
