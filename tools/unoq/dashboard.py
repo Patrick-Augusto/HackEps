@@ -2,12 +2,12 @@
 
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
 The only writes are POST /silos/nivel (a manual silo level) and POST /silos/verificar ("Verificar ahora": runs the
-alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md §9, both gated by $DASH_TOKEN.
-The token never travels in a URL (werkzeug and journald log URLs, and the Logs tab is public on the Wi-Fi):
-POST /silos/login checks it once and sets an HttpOnly, SameSite=Strict cookie.
+alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md §9.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
-Auth: set HACKEPS_DASH_TOKEN (e.g. Environment= in hackeps-dash.service) and open http://<board-ip>:8080/?token=<T>
-once (sets a cookie) or send "Authorization: Bearer <T>". Unset = open panel (warns at startup).
+Auth: one token, $HACKEPS_DASH_TOKEN (EnvironmentFile= in hackeps-dash.service). Without it every page answers with
+the login form; type the token there (POST /silos/login sets an HttpOnly, SameSite=Strict cookie) or send
+"Authorization: Bearer <T>". The token never travels in a URL: ?token= is ignored (werkzeug and journald log URLs,
+and the Logs tab shows journald). Unset = read pages open (warns at startup), writes fail closed (403).
 Bind address: HACKEPS_DASH_HOST (default 0.0.0.0).
 """
 import hmac
@@ -19,9 +19,9 @@ import subprocess
 import sys
 import time
 from datetime import datetime
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlsplit
 
-from flask import Flask, Response, abort, redirect, render_template_string, request
+from flask import Flask, abort, redirect, render_template_string, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import insights  # noqa: E402
@@ -32,6 +32,7 @@ PORT = int(os.environ.get("DASH_PORT", "8080"))
 UNITS = ("hackeps-app", "hackeps-ngrok", "hackeps-collector", "hackeps-dash")
 AGENT_COLOR = {"PedidoPienso": "#3987e5", "Recordatorios": "#d95926"}  # validated on the dark surface
 CONVERSATION_GAP_S = 600
+TABS = ("resumen", "conversaciones", "pedidos", "granjas", "silos", "brain", "logs")
 LHR_URL_FILE = os.environ.get("LHR_URL_FILE", os.path.expanduser("~/hackeps-data/lhr_url.txt"))
 
 dash = Flask(__name__)
@@ -39,26 +40,26 @@ logging.getLogger("werkzeug").setLevel(logging.WARNING)  # no access log: reques
 log = logging.getLogger(__name__)
 
 
-def _token_ok(given):
+def token_ok(value):
+    """Fail closed: without HACKEPS_DASH_TOKEN in the environment no token is valid."""
     expected = os.environ.get("HACKEPS_DASH_TOKEN", "")
-    return bool(given) and hmac.compare_digest(given.encode(), expected.encode())
+    return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
+
+
+def autorizado():
+    """Cookie from /silos/login, Bearer header, or the form field. Never the query string."""
+    bearer = request.headers.get("Authorization", "")
+    return any(token_ok(t) for t in (request.cookies.get("dash_token"), request.form.get("token"),
+                                     bearer[7:] if bearer.startswith("Bearer ") else ""))
 
 
 @dash.before_request
 def require_token():
-    if not os.environ.get("HACKEPS_DASH_TOKEN"):
+    """Whole panel behind the token. POSTs pass: each one checks Origin + token itself and fails closed (403)."""
+    if request.method == "POST" or not os.environ.get("HACKEPS_DASH_TOKEN") or autorizado():
         return None
-    bearer = request.headers.get("Authorization", "")
-    bearer = bearer[7:] if bearer.startswith("Bearer ") else ""
-    if _token_ok(request.args.get("token")):
-        # Swap the query token for a cookie and drop it from the URL (history, refresh, Referer).
-        args = {k: v for k, v in request.args.items() if k != "token"}
-        resp = redirect(request.path + ("?" + urlencode(args) if args else ""))
-        resp.set_cookie("dash_token", request.args["token"], httponly=True, samesite="Lax")
-        return resp
-    if any(_token_ok(t) for t in (request.cookies.get("dash_token"), bearer)):
-        return None
-    return Response("401 unauthorized: token required\n", 401)
+    tab = request.args.get("tab")
+    return render_template_string(PAGE, tab="login", next_tab=tab if tab in TABS else "resumen"), 401
 
 
 def log_lines():
@@ -110,17 +111,6 @@ def farms_view():
     out = insights.granjas(DB)
     peak = max([r["info"]["kg_animal"] for r in out if r["info"] and "kg_animal" in r["info"]] or [1])
     return out, peak
-
-
-def token_ok(value):
-    """Fail closed: without DASH_TOKEN in the environment no token is valid."""
-    expected = os.environ.get("DASH_TOKEN", "")
-    return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
-
-
-def autorizado():
-    """Cookie from /silos/login (or the form field). Never the query string."""
-    return token_ok(request.cookies.get("dash_token")) or token_ok(request.form.get("token"))
 
 
 def mismo_origen():
@@ -199,9 +189,9 @@ def journal(lines, query):
     except Exception as error:
         log.warning("journalctl failed: %r", error)  # detail in the log, never on the page
         out = ["journalctl falló"]
-    secret = os.environ.get("DASH_TOKEN")
-    if secret:  # journald lines from before the cookie login may still carry ?token=
-        out = [l.replace(secret, "[DASH_TOKEN]") for l in out]
+    secret = os.environ.get("HACKEPS_DASH_TOKEN")
+    if secret:  # old journald lines (or a pasted ?token=) may still carry it
+        out = [l.replace(secret, "[token]") for l in out]
     if query:
         out = [l for l in out if query.lower() in l.lower()]
     return out[::-1]
@@ -249,11 +239,13 @@ def index():
 
 @dash.route("/silos/login", methods=["POST"])
 def silos_login():
-    """DASH_TOKEN once, in a POST body; afterwards the HttpOnly cookie. Wrong or unset token: 403, no cookie."""
+    """The panel login: HACKEPS_DASH_TOKEN once, in a POST body; afterwards the HttpOnly cookie.
+    Wrong or unset token: 403, no cookie."""
     if not mismo_origen() or not token_ok(request.form.get("token")):
         abort(403)
-    resp = redirect("/?tab=silos", 303)
-    resp.set_cookie("dash_token", os.environ["DASH_TOKEN"], httponly=True, samesite="Strict", path="/")
+    tab = request.form.get("tab")  # only a known tab name: never an open redirect
+    resp = redirect("/?tab=" + (tab if tab in TABS else "silos"), 303)
+    resp.set_cookie("dash_token", os.environ["HACKEPS_DASH_TOKEN"], httponly=True, samesite="Strict", path="/")
     return resp
 
 
@@ -343,14 +335,20 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
 </style></head><body>
 <header>
   <h1>raton4</h1>
-  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('silos','Silos'),('brain','Datos Brain'),('logs','Logs')] %}
+  {% if tab != 'login' %}<nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('silos','Silos'),('brain','Datos Brain'),('logs','Logs')] %}
     <a href="?tab={{t}}" {% if tab == t %}aria-current="page"{% endif %}>{{label}}</a>{% endfor %}</nav>
   <div class="health">Brain snapshot:
     {% if last_run %}<span class="{{ 'ok' if last_run.ok else 'bad' }}">{{ 'ok' if last_run.ok else 'falló' }}</span> {{ hhmm(last_run.ts) }}
     {% else %}<span class="muted">todavía no</span>{% endif %}
-    {% if lhr_url %} · Granjero: <a href="{{ lhr_url }}" style="color:inherit">{{ lhr_url }}</a>{% endif %}</div>
+    {% if lhr_url %} · Granjero: <a href="{{ lhr_url }}" style="color:inherit">{{ lhr_url }}</a>{% endif %}</div>{% endif %}
 </header>
 <main>
+{% if tab == 'login' %}
+  <form method="post" action="/silos/login" class="verificar">
+    <input type="hidden" name="tab" value="{{ next_tab }}">
+    <input type="password" name="token" required autocomplete="current-password" aria-label="Token del panel"><button>Entrar</button>
+    <span class="muted">Panel protegido: entra con el token del panel (HACKEPS_DASH_TOKEN).</span></form>
+{% else %}
 <div class="tiles" aria-label="Últimas 24 horas">
   <div class="tile"><b>{{ kpi.turns or 0 }}</b><span>turnos en 24 h</span></div>
   <div class="tile"><b class="{{ 'bad' if kpi.errors else '' }}">{{ kpi.errors or 0 }}</b><span>errores</span></div>
@@ -424,7 +422,7 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
           <rect width="90" height="10" rx="3" fill="#2a2620"/><rect width="{{ 90 * i.kg_animal / peak_kg }}" height="10" rx="3" fill="#8cc63f"/></svg>
           {{ '%.1f'|format(i.kg_animal)|replace('.', ',') }}{% elif f.tipo == 'MADRES' %}<span class="muted">sin consumo en Brain</span>{% else %}<span class="muted">-</span>{% endif %}</td>
       <td>{% if i and i.pienso %}{{ i.etapa }} {{ i.pienso }}: {% if not i.pendiente %}completa{% if i.siguiente %}, sigue {{ i.siguiente }}{% endif %}{% else %}faltan {{ '%.0f'|format(i.pendiente) }} kg{% if i.dias_etapa %}, ~{{ i.dias_etapa }} días{% else %} <span class="muted">(varios lotes)</span>{% endif %}{% endif %}{% else %}<span class="muted">-</span>{% endif %}</td>
-      <td class="num">{% for d in f.clima %}<span class="{{ 'bad' if d.tmax >= 30 else '' }}">{{ '%.0f'|format(d.tmax) }}</span>{% if not loop.last %} / {% endif %}{% else %}<span class="muted">-</span>{% endfor %}</td>
+      <td class="num">{% for d in f.clima if d.tmax is not none %}<span class="{{ 'bad' if d.tmax >= 30 else '' }}">{{ '%.0f'|format(d.tmax) }}</span>{% if not loop.last %} / {% endif %}{% else %}<span class="muted">-</span>{% endfor %}</td>
       <td>{% if f.pedido %}{{ f.pedido.ids }}: {{ '%.0f'|format(f.pedido.kilos) }} kg {{ f.pedido.piensos|join('+') }}<br><span class="muted">{{ fecha_corta(f.pedido.ts) }}</span>{% else %}<span class="muted">ninguno</span>{% endif %}</td>
       <td>{% for a in f.avisos %}<span class="{{ 'bad' if 'Calor' in a or 'vigente' in a else '' }}" style="{{ '' if 'Calor' in a or 'vigente' in a else 'color:var(--straw)' }}">{{ a }}</span><br>{% else %}<span class="muted">-</span>{% endfor %}</td>
     </tr>{% else %}<tr><td colspan="9" class="muted">Sin snapshot de Brain todavía.</td></tr>{% endfor %}
@@ -435,8 +433,8 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
   <p class="legend">Nivel estimado = último nivel guardado + entregas de pedidos del reloj − consumo medio del lote, repartido por capacidad.
   </p>
   {% if not autorizado %}<form method="post" action="/silos/login" class="verificar">
-    <input type="password" name="token" required autocomplete="current-password" aria-label="DASH_TOKEN"><button>Entrar</button>
-    <span class="muted">Solo lectura: entra con DASH_TOKEN para guardar niveles y verificar.</span></form>{% endif %}
+    <input type="password" name="token" required autocomplete="current-password" aria-label="Token del panel"><button>Entrar</button>
+    <span class="muted">Solo lectura: entra con el token del panel para guardar niveles y verificar.</span></form>{% endif %}
   {% if autorizado %}<form method="post" action="/silos/verificar" class="verificar">
     <button>Verificar ahora</button>
     <span class="muted">Avisa al reloj de las granjas en alerta, como mucho una vez al día por granja.</span></form>{% endif %}
@@ -514,6 +512,7 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
     <span class="muted">Más recientes primero · se actualiza cada 15 s</span></form>
   <pre>{% for l in logs %}<span class="{{ 'bad' if 'ERROR' in l or 'Traceback' in l else '' }}">{{ l }}</span>
 {% endfor %}</pre>
+{% endif %}
 {% endif %}
 </main></body></html>"""
 

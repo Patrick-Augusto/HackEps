@@ -40,12 +40,19 @@ class TokenGateTest(unittest.TestCase):
             c = dashboard.dash.test_client()
             self.assertEqual(c.get("/").status_code, 401)
             self.assertEqual(c.get("/?token=wrong").status_code, 401)
+            # ?token= no longer authenticates (deliberate: the URL lands in logs/history); it gets the login form
             r = c.get("/?tab=logs&token=s3cret")
-            self.assertEqual(r.status_code, 302)  # token leaves the URL right away
-            self.assertNotIn("token", r.headers["Location"])
-            self.assertIn("tab=logs", r.headers["Location"])
+            self.assertEqual(r.status_code, 401)
+            self.assertIn('action="/silos/login"', r.get_data(as_text=True))
+            self.assertNotIn("s3cret", r.get_data(as_text=True))
+            self.assertNotIn("Set-Cookie", r.headers)
+            r = c.post("/silos/login", data={"token": "s3cret", "tab": "logs"})  # POST login
+            self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=logs"))
+            self.assertNotIn("s3cret", r.get_data(as_text=True) + r.headers["Location"])
             self.assertIn("httponly", r.headers["Set-Cookie"].lower())
+            self.assertIn("samesite=strict", r.headers["Set-Cookie"].lower())
             self.assertEqual(c.get("/?tab=logs").status_code, 200)  # cookie only
+            self.assertEqual(dashboard.dash.test_client().get("/?tab=logs&token=s3cret").status_code, 401)
             self.assertEqual(dashboard.dash.test_client().get(
                 "/", headers={"Authorization": "Bearer s3cret"}).status_code, 200)
             self.assertEqual(dashboard.dash.test_client().get(

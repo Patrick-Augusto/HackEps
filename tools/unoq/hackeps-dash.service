@@ -8,9 +8,10 @@ ExecStart=%h/hackeps/.venv/bin/python tools/unoq/dashboard.py
 Restart=always
 RestartSec=10
 Environment=PYTHONUNBUFFERED=1
-# Silos tab writes (POST /silos/nivel, /silos/verificar) need DASH_TOKEN; without it every POST is 403. Keep it out of git:
-#   echo "DASH_TOKEN=$(openssl rand -hex 16)" > ~/hackeps-data/dash.env && chmod 600 ~/hackeps-data/dash.env
-# then open http://<board-ip>:8080/?tab=silos and type it in the password field (it sets an HttpOnly cookie; never put it in a URL).
+# The whole panel is behind HACKEPS_DASH_TOKEN (unset: read pages open, Silos writes always 403). Keep it out of git:
+#   echo "HACKEPS_DASH_TOKEN=$(openssl rand -hex 16)" > ~/hackeps-data/dash.env && chmod 600 ~/hackeps-data/dash.env
+# then open http://<board-ip>:8080/ and type it in the login form (POST, sets an HttpOnly cookie), or send
+# "Authorization: Bearer <T>". ?token=<T> in the URL is ignored and just shows the login form: never put it in a URL.
 EnvironmentFile=-%h/hackeps-data/dash.env
 
 [Install]

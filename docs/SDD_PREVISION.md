@@ -215,12 +215,16 @@ nível estimado hoje, último ponto (quando/quanto), campo "Nuevo nivel (kg)" + 
 `manual`); por granja: dias até vazio, prazo, estado (ok / alerta / sem dados / no elegível + motivo);
 botão **"Verificar ahora"**; lista das últimas pré-ordens e alertas. Valida: kg numérico, 0 ≤ kg ≤ capacidade.
 **Segurança:** o painel escuta em `0.0.0.0` e a "rede local" é o Wi-Fi da hackathon, compartilhado com outros times.
-Todo POST exige o token da variável `DASH_TOKEN`; sem ele → 403. O token **nunca vai numa URL** (o werkzeug loga a
-linha da requisição no journald e a aba "Logs" é pública no Wi-Fi): `POST /silos/login` (campo senha) confere com
-`hmac.compare_digest` (fail closed sem `DASH_TOKEN`) e grava o cookie `dash_token` HttpOnly, SameSite=Strict, Path=/;
-os POSTs aceitam esse cookie (nunca query string) e recusam `Origin` diferente do host. Sem o cookie, a aba mostra só
-leitura + o formulário de login. Defesa em profundidade: access log do werkzeug desligado, `referrer: no-referrer`,
-e a aba "Logs" troca o valor do token por `[DASH_TOKEN]` (linhas antigas). Sem eco de entrada no HTML.
+Um único token, `HACKEPS_DASH_TOKEN` (o mesmo do gate do painel inteiro, #21). Com ele definido, **todo** o painel
+exige autenticação (`before_request`): cookie `dash_token` ou `Authorization: Bearer <T>`, comparados com
+`hmac.compare_digest`; sem isso, qualquer página responde 401 com o formulário de login. O token **nunca vai numa
+URL** (o werkzeug loga a linha da requisição no journald e a aba "Logs" mostra o journald): `?token=` é ignorado (não
+autentica, nunca é ecoado) e `POST /silos/login` (campo senha; serve de login geral, volta à aba pedida) grava o
+cookie `dash_token` HttpOnly, SameSite=Strict, Path=/. Sem a variável, as páginas de leitura ficam abertas (aviso no
+start) mas as escritas (`/silos/nivel`, `/silos/verificar`, login) falham fechadas → 403. Os POSTs aceitam cookie,
+Bearer ou o campo do formulário (nunca query string) e recusam `Origin` diferente do host. Defesa em profundidade:
+access log do werkzeug em WARNING, `referrer: no-referrer`, a aba "Logs" troca o valor do token por `[token]`
+(linhas antigas), `n` dos logs limitado a 1..1000. Sem eco de entrada no HTML.
 Estado da granja no painel = o de `verificar`: "en camino" (com o motivo) quando há pedido a caminho (I9,
 `prevision.en_transito`).
 
@@ -315,7 +319,7 @@ Arquivo compartilhado: `tests/test_unoq_dashboard.py` é tocado por P5a, P5b e P
 - **Rollback:** reverter.
 
 ### P5b — Painel: "Verificar ahora" + listas · C · `desenvolvedor` · revisor `seguranca`
-- **Depende de:** P3 e P5a. **Tarefas:** botão POST (com `DASH_TOKEN`) que chama `prevision.verificar`; listas de pré-ordens e alertas.
+- **Depende de:** P3 e P5a. **Tarefas:** botão POST (com `HACKEPS_DASH_TOKEN`) que chama `prevision.verificar`; listas de pré-ordens e alertas.
 - **Verificação:** clique gera no máximo 1 recordatorio por granja/dia (I7) com Brain falso.
 - **Rollback:** reverter.
 
@@ -356,6 +360,8 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 | 29/11 | P3 (§7) | A reserva `alerta(dia, granja)` vem antes de caducar/criar pré-ordens | Corrida coletor × painel: um recordatorio nunca aponta para pré-ordem que o outro processo acabou de caducar |
 | 29/11 | P3 (§7) | Timeout sem confirmação de `list_reminders` mantém a reserva (`reminder_id` NULL); só apaga se a lista confirma que não está | Preferir nenhum duplicado a um reenvio no mesmo dia |
 | 29/11 | §9 | Painel mostra "en camino" + motivo como `verificar` (`prevision.en_transito`, I9 num só lugar); erros do Brain/journalctl aparecem genéricos, detalhe só no log | Painel e job divergiam; `repr(error)` na página vazava detalhes |
+| 29/11 | — | Merge de #21 (fix/pente-fino-regressoes) e #23 (fix/pp-split-rem-dup) sobre esta branch, depois `main`: `pedidos_reloj` = filtro `delete_conversation = 1` de #21 + dedupe por `pedido_id` + `entregas` (cai o teste `"cread" in reply`); `_validate_response` = `misma`/`sin_enmienda` + carry de `Creados` de #21 + carry de `PreordenId` e oferta de pré-ordem; fixtures de `turns` ganham `delete_conversation` | Ordem combinada: #21 → #23 → previsão |
+| 29/11 | §9 | Um só mecanismo de auth do painel: `HACKEPS_DASH_TOKEN` (some o `DASH_TOKEN`); gate `before_request` de #21 para o painel todo (cookie `dash_token` ou Bearer), mas `?token=` deixa de autenticar: sem auth → 401 com o formulário de login; `POST /silos/login` é o login geral; escritas falham fechadas sem a variável; aba Granjas não quebra com `tmax` NULL | Mudança deliberada combinada com o dono de #21: o token na URL ia para o journald e a aba Logs. Deploy: abrir `?token=` uma vez agora mostra o login |
 
 ## 13. Riscos
 

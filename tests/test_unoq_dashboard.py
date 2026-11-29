@@ -111,7 +111,7 @@ class GranjeroBITest(unittest.TestCase):
 
 
 class SilosTest(unittest.TestCase):
-    """Panel 'Silos' (SDD_PREVISION §9): the only write in the dashboard, gated by DASH_TOKEN."""
+    """Panel 'Silos' (SDD_PREVISION §9): the only write in the dashboard, gated by HACKEPS_DASH_TOKEN."""
 
     def setUp(self):
         from tools.unoq import collector
@@ -125,7 +125,7 @@ class SilosTest(unittest.TestCase):
             con.executemany("INSERT INTO silos VALUES (?,?,?)", [("0001", "1", 10000), ("0001", "2", 9000)])
             con.execute("INSERT INTO program VALUES ('0001','1',NULL,'CC-21','x',12000,9100,10,10)")
         self.client = dashboard.dash.test_client()
-        env = mock.patch.dict(os.environ, {"DASH_TOKEN": "s3cret"})
+        env = mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": "s3cret"})
         env.start()
         self.addCleanup(env.stop)
 
@@ -156,9 +156,9 @@ class SilosTest(unittest.TestCase):
         for form in ({"token": ""}, {"token": "nope"}, {"token": "s3creté"}):
             self.assertEqual(self.post(kg="100", **form).status_code, 403)
         self.assertEqual(self.client.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}).status_code, 403)
-        with mock.patch.dict(os.environ, {"DASH_TOKEN": ""}):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": ""}):
             self.assertEqual(self.post(kg="100", token="").status_code, 403)
-        del os.environ["DASH_TOKEN"]
+        del os.environ["HACKEPS_DASH_TOKEN"]
         self.assertEqual(self.post(kg="100").status_code, 403)  # unset -> fail closed
         self.assertEqual(self.puntos(), [])
 
@@ -213,19 +213,20 @@ class SilosTest(unittest.TestCase):
         ok = anon.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}, headers={"Origin": "http://localhost"})
         self.assertEqual(ok.status_code, 303)
         self.assertEqual(len(self.puntos()), 1)
-        with mock.patch.dict(os.environ, {"DASH_TOKEN": ""}):  # unset -> fail closed, even with the old cookie
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": ""}):  # unset -> fail closed, even with the old cookie
             self.assertEqual(self.login("").status_code, 403)
             self.assertEqual(anon.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}).status_code, 403)
 
     def test_logs_tab_never_shows_the_token(self):
         line = '2026-11-29T10:00:00 raton4 python[1]: 10.0.0.7 - - "GET /?tab=silos&token=s3cret HTTP/1.1" 200 -'
         run = mock.Mock(return_value=mock.Mock(stdout=line + "\n"))
+        self.login()  # the whole panel is behind the token
         with mock.patch.object(dashboard.subprocess, "run", run):
             for q in ("", "s3cret", "s3c"):
                 body = self.client.get("/?tab=logs&q=" + q).get_data(as_text=True)
                 self.assertNotIn("s3cret", body.replace('value="s3cret"', ""), q)  # the echoed filter box aside
             body = self.client.get("/?tab=logs").get_data(as_text=True)
-        self.assertIn("token=[DASH_TOKEN]", body)
+        self.assertIn("token=[token]", body)
         with mock.patch.object(dashboard.subprocess, "run", side_effect=OSError("/secret/path")):
             body = self.client.get("/?tab=logs").get_data(as_text=True)
         self.assertIn("journalctl falló", body)
@@ -233,6 +234,7 @@ class SilosTest(unittest.TestCase):
         self.assertEqual(dashboard.logging.getLogger("werkzeug").level, dashboard.logging.WARNING)
 
     def test_tab_renders_with_empty_db(self):
+        self.login()
         with mock.patch.object(dashboard, "DB", os.path.join(tempfile.mkdtemp(), "vacia.db")):
             r = self.client.get("/?tab=silos")
         self.assertEqual(r.status_code, 200)
@@ -253,7 +255,7 @@ class VerificarAhoraTest(unittest.TestCase):
         for p in (mock.patch.object(dashboard, "DB", self.db), mock.patch.object(granjero, "DB", self.db),
                   mock.patch.object(dashboard, "now", lambda: DIEZ),
                   mock.patch.object(dashboard, "brain_api", self.brain.api),
-                  mock.patch.dict(dashboard.ULTIMA, clear=True), mock.patch.dict(os.environ, {"DASH_TOKEN": "s3cret"})):
+                  mock.patch.dict(dashboard.ULTIMA, clear=True), mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": "s3cret"})):
             p.start()
             self.addCleanup(p.stop)
         self.client, self.ahora = dashboard.dash.test_client(), DIEZ
@@ -292,6 +294,7 @@ class VerificarAhoraTest(unittest.TestCase):
         (g,) = [x for x in dashboard.silos_view(self.ahora) if x["granja"] == "0001"]
         self.assertEqual((g["estado"], g["motivo"]), (r["estado"], r["motivo"]))
         self.assertEqual(g["estado"], "en camino")
+        self.client.post("/silos/login", data={"token": "s3cret"})
         page = self.client.get("/?tab=silos").get_data(as_text=True)
         self.assertIn("hay un pedido en camino", page)
         self.q_delete_aceptada()
@@ -311,9 +314,9 @@ class VerificarAhoraTest(unittest.TestCase):
         with mock.patch("prevision.verificar") as verificar:
             for form in ({"token": ""}, {"token": "nope"}):
                 self.assertEqual(self.click(**form).status_code, 403)
-            with mock.patch.dict(os.environ, {"DASH_TOKEN": ""}):
+            with mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": ""}):
                 self.assertEqual(self.click(token="").status_code, 403)
-            del os.environ["DASH_TOKEN"]
+            del os.environ["HACKEPS_DASH_TOKEN"]
             self.assertEqual(self.click().status_code, 403)  # unset -> fail closed
         verificar.assert_not_called()
         self.assertEqual(self.brain.creados, [])
@@ -350,6 +353,8 @@ class GranjeroNullWeatherTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         g = [x for x in r.get_json()["granjas"] if x["granja"] == "0099"][0]
         self.assertIsNone(g["tmax"])
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": ""}):
+            self.assertEqual(dashboard.dash.test_client().get("/?tab=granjas").status_code, 200)  # nor the panel
 
 
 if __name__ == "__main__":
