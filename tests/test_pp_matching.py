@@ -52,6 +52,9 @@ class ResolveTest(unittest.TestCase):
         r = resolve("los ol", GRANJAS)
         self.assertEqual((r["status"], r["value"]), ("choice", None))
         self.assertEqual(sorted(o.split(" - ")[0] for o in r["opciones"]), ["0009", "0019"])
+        r = resolve("granja los", GRANJAS)
+        self.assertEqual((r["status"], r["value"]), ("choice", None))
+        self.assertEqual(sorted(o.split(" - ")[0] for o in r["opciones"]), ["0009", "0019"])
 
     def test_numero_y_nombre_se_contradicen(self):
         for texto, codigos in (("granja 9 los olmos", ["0009", "0019"]),

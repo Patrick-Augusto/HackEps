@@ -6,6 +6,9 @@ alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md 
 The token never travels in a URL (werkzeug and journald log URLs, and the Logs tab is public on the Wi-Fi):
 POST /silos/login checks it once and sets an HttpOnly, SameSite=Strict cookie.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
+Auth: set HACKEPS_DASH_TOKEN (e.g. Environment= in hackeps-dash.service) and open http://<board-ip>:8080/?token=<T>
+once (sets a cookie) or send "Authorization: Bearer <T>". Unset = open panel (warns at startup).
+Bind address: HACKEPS_DASH_HOST (default 0.0.0.0).
 """
 import hmac
 import logging
@@ -16,9 +19,9 @@ import subprocess
 import sys
 import time
 from datetime import datetime
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
-from flask import Flask, abort, redirect, render_template_string, request
+from flask import Flask, Response, abort, redirect, render_template_string, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import insights  # noqa: E402
@@ -34,6 +37,36 @@ LHR_URL_FILE = os.environ.get("LHR_URL_FILE", os.path.expanduser("~/hackeps-data
 dash = Flask(__name__)
 logging.getLogger("werkzeug").setLevel(logging.WARNING)  # no access log: request lines never reach journald
 log = logging.getLogger(__name__)
+
+
+def _token_ok(given):
+    expected = os.environ.get("HACKEPS_DASH_TOKEN", "")
+    return bool(given) and hmac.compare_digest(given.encode(), expected.encode())
+
+
+@dash.before_request
+def require_token():
+    if not os.environ.get("HACKEPS_DASH_TOKEN"):
+        return None
+    bearer = request.headers.get("Authorization", "")
+    bearer = bearer[7:] if bearer.startswith("Bearer ") else ""
+    if _token_ok(request.args.get("token")):
+        # Swap the query token for a cookie and drop it from the URL (history, refresh, Referer).
+        args = {k: v for k, v in request.args.items() if k != "token"}
+        resp = redirect(request.path + ("?" + urlencode(args) if args else ""))
+        resp.set_cookie("dash_token", request.args["token"], httponly=True, samesite="Lax")
+        return resp
+    if any(_token_ok(t) for t in (request.cookies.get("dash_token"), bearer)):
+        return None
+    return Response("401 unauthorized: token required\n", 401)
+
+
+def log_lines():
+    try:
+        n = int(request.args.get("n", "300"))
+    except ValueError:
+        return 300
+    return min(max(n, 1), 1000)
 
 
 def rows(sql, args=()):
@@ -210,7 +243,7 @@ def index():
         ctx["reminders"] = rows("SELECT * FROM reminders ORDER BY scheduled_at DESC LIMIT 60")
     elif tab == "logs":
         ctx["q"] = request.args.get("q", "")
-        ctx["logs"] = journal(int(request.args.get("n", "300")), ctx["q"])
+        ctx["logs"] = journal(log_lines(), ctx["q"])
     return render_template_string(PAGE, **ctx)
 
 
@@ -486,4 +519,8 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
 
 
 if __name__ == "__main__":
-    dash.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+    if not os.environ.get("HACKEPS_DASH_TOKEN"):
+        logging.basicConfig()
+        logging.getLogger("dashboard").warning(
+            "HACKEPS_DASH_TOKEN not set: dashboard is OPEN (transcripts, reminders, logs) to the whole LAN")
+    dash.run(host=os.environ.get("HACKEPS_DASH_HOST", "0.0.0.0"), port=PORT, debug=False, use_reloader=False)

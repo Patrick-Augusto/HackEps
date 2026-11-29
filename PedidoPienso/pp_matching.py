@@ -40,14 +40,17 @@ def strip_accents(texto):
 def words_to_digits(texto):
     """'treinta y cuatro mil trescientos' -> '34300'. Texto ya normalizado."""
     out, total, actual, en_numero = [], 0, 0, False
-    for tok in texto.split():
+    toks = texto.split()
+    for i, tok in enumerate(toks):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
         if tok in UNIDADES:
             actual += UNIDADES[tok]
             en_numero = True
         elif tok == "mil":
             total += (actual or 1) * 1000
             actual, en_numero = 0, True
-        elif tok == "y" and en_numero:
+        elif tok == "y" and en_numero and ((UNIDADES.get(toks[i - 1], 0) in range(20, 100, 10) and 1 <= UNIDADES.get(nxt, 0) <= 9)
+                                             or (toks[i - 1] == "mil" and UNIDADES.get(nxt, 0) >= 100)):
             continue
         else:
             if en_numero:
@@ -98,8 +101,17 @@ def resolve(texto, candidatos):
     """
     descripciones = {c: d or "" for c, d in candidatos}
     etiquetas = {c: "{} - {}".format(c, d) if d else str(c) for c, d in candidatos}
-    tokens = _palabras(texto)
+    texto_tokens = norm(texto).split()
+    tokens = [t for t in texto_tokens if t not in STOPWORDS]
     if not tokens:
+        articulos = [t for t in texto_tokens if t in {"el", "la", "los", "las"}]
+        if articulos:
+            prefijos = [
+                c for c, descripcion in descripciones.items()
+                if norm(descripcion).split()[:len(articulos)] == articulos
+            ]
+            if prefijos:
+                return _result("choice", opciones=[etiquetas[c] for c in prefijos])
         return _result("none")
 
     # 1. Codigo exacto ("CC-31", "cc31", "0009", "2")

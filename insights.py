@@ -75,15 +75,15 @@ def calor(dias):
 
 def pedidos_reloj(granja=None, db=None):
     """Pedidos creados desde el reloj, del log de turnos (Brain no permite listarlos). Mas recientes primero.
-
+    Solo turnos finales (delete_conversation=1): el fallo parcial deja la conversacion abierta y repetiria ids.
     Sin repetir pedido_id (el reintento "Creados: ..." y el anuncio final traen los mismos). "entregas": por
     pedido creado (solo Pedido[:len(Creados)]), {"pedido_id", "granja", "fecha_entrega" YYYYMMDD, "silos": {silo: kg}}."""
     out, vistos = [], set()
-    for t in _rows("SELECT ts, reply, state_json FROM turns WHERE state_json LIKE '%\"Creados\"%' ORDER BY ts DESC", db=db):
+    for t in _rows("SELECT ts, reply, state_json FROM turns WHERE delete_conversation = 1 AND state_json LIKE '%\"Creados\"%' ORDER BY ts DESC", db=db):
         parms = (json.loads(t["state_json"] or "{}") or {}).get("ModelParms") or {}
         creados = [c for c in parms.get("Creados") or [] if str(c.get("pedido_id")) not in vistos]
-        if not creados or not t["reply"] or "cread" not in t["reply"].lower():
-            continue  # reintento tras fallo parcial: aun no anunciado
+        if not creados or not t["reply"]:
+            continue
         pedido = parms.get("Pedido") or [{}]
         nuevos = [(c, p) for c, p in zip(parms["Creados"], pedido) if c in creados]
         g = (pedido[0] or {}).get("Granja", "-")

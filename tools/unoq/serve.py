@@ -6,10 +6,12 @@ Same startup as `python app.py` (register with Brain, then serve). On top of it:
 - never lets a logging failure touch the reply sent to the watch.
 Usage: .venv/bin/python tools/unoq/serve.py   (DB path: $HACKEPS_DB)
 """
+import copy
 import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 
 from flask import g, request
@@ -63,7 +65,10 @@ def timed_call_llm_json(*args, **kwargs):
         return result
     except Exception as error:
         g.llm_error = repr(error)[:300]
-        raise
+        app.logger.error("LLM call failed: %s", g.llm_error)
+        # Empty proposal: both validators keep the previous state and ask again, instead of app.py's
+        # 500 that shows the upstream host on the watch.
+        return {}  # no ModelParms: agents keep prevState and ask to repeat
     finally:
         g.llm_ms = int((time.monotonic() - start) * 1000)
 
@@ -73,9 +78,42 @@ app.call_llm_json = timed_call_llm_json  # run_llm_agent looks it up on the modu
 _pp_brain_api = app.build_pedido_pienso_brain_api
 
 
+CACHE_TTL = 30
+_CACHED = ("get_farms", "get_farm", "get_farm_lots", "get_farm_silos", "get_farm_program", "get_piensos")
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+def _cached(name, fn):
+    def wrapper(*args, **kwargs):
+        key = (name, args, tuple(sorted(kwargs.items())))
+        with _cache_lock:
+            hit = _cache.get(key)
+            if hit and time.monotonic() - hit[0] < CACHE_TTL:
+                return copy.deepcopy(hit[1])
+        value = fn(*args, **kwargs)  # errors propagate and are never cached
+        with _cache_lock:
+            _cache[key] = (time.monotonic(), copy.deepcopy(value))
+        return value
+    return wrapper
+
+
 def pp_brain_api_with_local_data():
     """Brain helpers plus the board's SQLite data (watch orders, weather, pre-orders) for the hybrid info states."""
     api = _pp_brain_api()
+    # ponytail: 30 s TTL, unbounded dict (few farms), no per-key lock; a stampede costs a duplicate GET.
+    for name in _CACHED:
+        if name in api:
+            api[name] = _cached(name, api[name])
+    create = api["create_pedido"]
+
+    def create_and_invalidate(*args, **kwargs):  # silos/program change after an order
+        try:
+            return create(*args, **kwargs)
+        finally:
+            with _cache_lock:
+                _cache.clear()
+    api["create_pedido"] = create_and_invalidate
     api["watch_orders"] = lambda granja=None: insights.pedidos_reloj(granja, DB)
     api["weather"] = lambda localidad: insights.clima(localidad, DB)
     api["preorden_pendiente"] = lambda: prevision.preorden_pendiente(DB)
@@ -86,6 +124,17 @@ def pp_brain_api_with_local_data():
 
 app.build_pedido_pienso_brain_api = pp_brain_api_with_local_data
 app.app.register_blueprint(granjero)  # /granja: the farmer's page on the same public ngrok URL
+
+
+LOCAL_ADDRS = ("127.0.0.1", "::1")
+
+
+@app.app.before_request
+def register_only_local():
+    # /register re-points Brain at this host; ngrok always adds X-Forwarded-For, so tunnel traffic is refused.
+    if request.path == "/register" and (request.remote_addr not in LOCAL_ADDRS
+                                        or request.headers.get("X-Forwarded-For")):
+        return {"error": "forbidden"}, 403
 
 
 @app.app.before_request

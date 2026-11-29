@@ -137,7 +137,8 @@ class ReminderAgent:
 
     def is_exit_request(self):
         text = plain_text(self.userMessageText)
-        return text in EXIT_WORDS or text.startswith("salir")
+        # "salir a correr mañana" is a reminder, not an exit.
+        return text in EXIT_WORDS or bool(re.match(r"salir\s+(del?|ya|ahora|por favor|gracias)\b", text))
 
     def summary(self, reminder, moment):
         """One fact per line for the watch screen, ending in what to say."""
@@ -158,6 +159,12 @@ class ReminderAgent:
         llm = self.chatGPTResponse if isinstance(self.chatGPTResponse, dict) else {}
         llm_parms = llm.get("ModelParms") if isinstance(llm.get("ModelParms"), dict) else {}
         prev_parms = self.previous_parms()
+        if not llm.get("ModelParms") and not self.is_exit_request() \
+                and plain_text(self.userMessageText) not in YES_WORDS | NO_WORDS:
+            # No usable LLM output (e.g. serve.py's fallback when the LLM is down): keep the state, ask again.
+            self.chatGPTResponse = copy.deepcopy(self.prevState)
+            self.set_message("No te he entendido. ¿Puedes repetirlo?", "No te he entendido. Repítelo.")
+            return
 
         proposed = str(llm_parms.get("Estado") or "").strip().upper()
         if proposed not in self.VALID_STATES:
@@ -289,16 +296,18 @@ class ReminderAgent:
             return
 
         try:
-            created = self.createReminder(reminder, validation["scheduled_at"])
+            # A resent "sí" (watch timeout) or a retry after an ambiguous Brain answer must not ring twice.
+            created = self.find_same_active(reminder, validation["scheduled_at"]) \
+                or self.createReminder(reminder, validation["scheduled_at"])
         except Exception:
             if self.logger:
                 self.logger.exception("[Recordatorios] create_reminder fallo")
             parms["Estado"] = "REM_CONFIRM"
-            parms["Validado"] = "No"
+            parms["Validado"] = "Si"  # keep the confirmed snapshot: one "sí" retries
             self.set_message("No he podido crearlo. ¿Lo intento otra vez?", "No he podido crearlo.")
             return
 
-        reminder["ReminderId"] = str(created.get("reminder_id") or "")
+        reminder["ReminderId"] = str(created["reminder_id"])
         self.set_message(f"Creado para el {format_when(validation['moment'])}.", "Recordatorio creado.")
         if self.should_end_conversation_after_create(created):
             self.end_conversation()
@@ -310,10 +319,27 @@ class ReminderAgent:
             tone=reminder["Tono"],
         )
         created = (result or {}).get("reminder")
-        if not isinstance(created, dict) or not created.get("reminder_id"):
+        if not isinstance(created, dict) or created.get("reminder_id") is None:
             raise ValueError(f"Respuesta inesperada de create_reminder: {result}")
         self.log("creado %s para %s", created.get("reminder_id"), scheduled_at)
         return created
+
+    def find_same_active(self, reminder, scheduled_at):
+        """Active reminder with the same minute and text, or None. A failed lookup never blocks creating."""
+        try:
+            result = self.brain_api["list_reminders"](include_closed=False, limit=50)
+        except Exception:
+            if self.logger:
+                self.logger.exception("[Recordatorios] list_reminders fallo antes de crear")
+            return None
+        minute = str(scheduled_at).replace("T", " ")[:16]
+        for item in (result or {}).get("reminders") or []:
+            if (isinstance(item, dict) and item.get("reminder_id") is not None
+                    and str(item.get("scheduled_at") or "").replace("T", " ")[:16] == minute
+                    and str(item.get("text") or "") == reminder["Texto"]):
+                self.log("ya existe %s para %s, no se duplica", item["reminder_id"], scheduled_at)
+                return item
+        return None
 
     def fetch_active_reminders(self):
         result = self.brain_api["list_reminders"](include_closed=False, limit=LIST_LIMIT)

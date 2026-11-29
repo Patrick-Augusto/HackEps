@@ -25,7 +25,12 @@ class FakeReminderBrain:
         if self.fail_create:
             raise RuntimeError("brain down")
         self.created.append((text, scheduled_at, tone))
-        return {"reminder": {"reminder_id": "new%d" % len(self.created), "text": text, "scheduled_at": scheduled_at}}
+        item = {"reminder_id": self.next_id(), "text": text, "scheduled_at": scheduled_at}
+        self.active.append(item)  # like Brain: a created reminder is listed as active
+        return {"reminder": item}
+
+    def next_id(self):
+        return "new%d" % len(self.created)
 
     def cancel_reminder(self, reminder_id):
         self.cancelled.append(reminder_id)
@@ -130,9 +135,32 @@ class ReminderConfirmationTest(unittest.TestCase):
         brain = FakeReminderBrain(fail_create=True)
         r = turn(brain, self.confirm, "si", "REM_CREATE", fecha=self.fecha, hora="10:00", texto="Silo 2")
         self.assertEqual(estado(r), "REM_CONFIRM")
-        self.assertEqual(r["agent_state"]["ModelParms"]["Validado"], "No")
+        self.assertEqual(r["agent_state"]["ModelParms"]["Validado"], "Si")  # one "sí" retries
         self.assertNotIn("Creado", r["reply"])
         self.assertFalse(r["delete_conversation"])
+
+
+    def test_resent_yes_does_not_duplicate(self):
+        # the watch gives up (~23 s) and resends the same "sí" with the same previous_state
+        first = turn(self.brain, self.confirm, "si", "REM_CREATE", fecha=self.fecha, hora="10:00", texto="Silo 2")
+        again = turn(self.brain, self.confirm, "si", "REM_CREATE", fecha=self.fecha, hora="10:00", texto="Silo 2")
+        self.assertEqual(len(self.brain.created), 1)
+        self.assertTrue(again["delete_conversation"])
+        self.assertEqual(again["agent_state"]["ModelParms"]["Reminder"]["ReminderId"],
+                         first["agent_state"]["ModelParms"]["Reminder"]["ReminderId"])
+
+    def test_reminder_id_zero_is_success(self):
+        self.brain.next_id = lambda: 0
+        r = turn(self.brain, self.confirm, "si", "REM_CREATE", fecha=self.fecha, hora="10:00", texto="Silo 2")
+        self.assertIn("Creado", r["reply"])
+        self.assertEqual(r["agent_state"]["ModelParms"]["Reminder"]["ReminderId"], "0")
+        self.assertEqual(len(self.brain.created), 1)
+
+    def test_list_failure_still_creates(self):
+        api = self.brain.api()
+        api["list_reminders"] = lambda **kw: (_ for _ in ()).throw(RuntimeError("down"))
+        agent = ReminderAgent({"user_text": "si", "previous_state": self.confirm}, api)
+        self.assertIsNone(agent.find_same_active({"Texto": "x"}, "2099-01-01 09:00:00"))
 
 
 class ReminderExitListCancelTest(unittest.TestCase):
