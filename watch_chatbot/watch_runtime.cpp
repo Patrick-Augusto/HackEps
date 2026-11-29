@@ -131,9 +131,18 @@ void runWatchApplicationLoop() {
     pollReminderIfNeeded();
     serviceReminderToneLoop();
 
+    if (preorderArmedMs != 0 && (millis() - preorderArmedMs) >= PREORDER_ARM_MS) {
+      preorderArmedMs = 0;
+      renderChatScreen();
+    }
+
     if (recordButton.releasedEvent) {
       markUserInteraction();
-      setStatusMessage("PWR cierra recordatorio", RGB565_YELLOW);
+      if (isPreorderReminder()) {
+        handlePreorderBootRelease();
+      } else {
+        setStatusMessage("PWR cierra recordatorio", RGB565_YELLOW);
+      }
     }
 
     if (powerButton.releasedEvent) {

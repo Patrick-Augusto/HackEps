@@ -14,6 +14,9 @@ ExecStart=%h/hackeps/.venv/bin/python tools/unoq/serve.py
 Restart=always
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
+# HACKEPS_WATCH_TOKEN (watch BOOT confirm, POST /watch/preorden) lives here: chmod 600, never in git.
+# Unset -> the endpoint refuses everything (403).
+EnvironmentFile=-%h/hackeps-data/app.env
 
 [Install]
 WantedBy=default.target

@@ -14,6 +14,9 @@ CONFIG_KEYS = ("DEVICE_ID", "PUBLIC_ENDPOINT_URL", "LOCAL_PORT", "BRAIN_BASE_URL
 FIRMWARE_ALLOWED = {
     "watch_chatbot/watch_ui.cpp", "watch_chatbot/watch_app.cpp", "watch_chatbot/watch_app.h",
     "watch_chatbot/watch_fonts.h", "watch_chatbot/watch_chatbot.ino", "watch_chatbot/watch_ota.cpp",
+    # BOOT confirms the pre-order from the alarm: allowed by the challenge owner's ruling (BLUEPRINT §6, I3 row).
+    "watch_chatbot/watch_network.cpp", "watch_chatbot/watch_runtime.cpp", "watch_chatbot/watch_audio.cpp",
+    "watch_chatbot/preorden_secret.h.example",
 }
 
 

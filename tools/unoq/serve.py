@@ -7,6 +7,7 @@ Same startup as `python app.py` (register with Brain, then serve). On top of it:
 Usage: .venv/bin/python tools/unoq/serve.py   (DB path: $HACKEPS_DB)
 """
 import copy
+import hmac
 import json
 import os
 import sqlite3
@@ -20,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import app  # noqa: E402  (app.py stays untouched; we only wrap it)
 import insights  # noqa: E402
 import prevision  # noqa: E402
+from PedidoPienso.pp_rules import flatten_lines, fmt_kg, validate_pedido  # noqa: E402
 from tools.unoq import leds  # noqa: E402
 from tools.unoq.granjero import granjero  # noqa: E402
 
@@ -124,6 +126,86 @@ def pp_brain_api_with_local_data():
 
 app.build_pedido_pienso_brain_api = pp_brain_api_with_local_data
 app.app.register_blueprint(granjero)  # /granja: the farmer's page on the same public ngrok URL
+
+
+_preorden_lock = threading.Lock()  # ponytail: one global lock; a double BOOT press must never create two orders
+
+
+def _preorden_msg(pedido_id, pre):
+    piensos = ", ".join(dict.fromkeys(l["Pienso"] for l in json.loads(pre["lineas"])))
+    return "Pedido %s creado: %s kg %s" % (pedido_id, fmt_kg(pre["kilos"]), piensos)
+
+
+@app.app.route("/watch/preorden", methods=["POST"])
+def watch_preorden():
+    """BOOT twice on the pre-order alarm (docs/SDD_PREVISION.md §8): the watch talks to us directly, Brain has no
+    "confirm pre-order" endpoint. {"reminder_id", "accion": "confirmar"|"rechazar"} + X-Preorden-Token."""
+    token = os.environ.get("HACKEPS_WATCH_TOKEN", "")
+    sent = request.headers.get("X-Preorden-Token", "")
+    if not token or not hmac.compare_digest(sent.encode(), token.encode()):  # fail closed: unset token -> 403
+        return {"ok": False, "mensaje": "No autorizado"}, 403
+    body = request.get_json(silent=True) or {}
+    rid, accion = str(body.get("reminder_id") or ""), body.get("accion")
+    if not rid or accion not in ("confirmar", "rechazar"):
+        return {"ok": False, "mensaje": "Petición no válida"}, 400
+    with _preorden_lock:
+        filas = insights._rows("SELECT p.* FROM alerta a JOIN preorden p ON p.id = a.preorden_id "
+                               "WHERE a.reminder_id = ? ORDER BY a.ts DESC LIMIT 1", (rid,), DB)
+        if not filas:
+            return {"ok": False, "mensaje": "No encuentro ese pedido"}, 404
+        pre = filas[0]
+        if accion == "rechazar":
+            if pre["estado"] == "descartada" or prevision.preorden_marcar(DB, pre["id"], "descartada", None, pre["granja"]):
+                return {"ok": True, "mensaje": "Pedido descartado"}
+            return {"ok": False, "mensaje": "Ese pedido ya no está pendiente"}, 409
+        if pre["estado"] == "aceptada" and pre["pedido_id"]:  # idempotent: never create twice
+            return {"ok": True, "mensaje": _preorden_msg(pre["pedido_id"], pre)}
+        if pre["estado"] != "pendiente":
+            return {"ok": False, "mensaje": "Ese pedido ya no está pendiente"}, 409
+        return _confirmar_preorden(pre)
+
+
+def _confirmar_preorden(pre):
+    t0 = time.time()
+    api = app.build_pedido_pienso_brain_api()
+    v = validate_pedido([{"Granja": pre["granja"], "Lineas": json.loads(pre["lineas"])}], api)
+    if not v["ok"] and v["problem"]["code"] == "BRAIN_ERROR":
+        app.logger.error("watch preorden %s: Brain failed validating: %s", pre["id"], v["problem"]["text"])
+        return {"ok": False, "mensaje": "No se pudo confirmar. Inténtalo por voz."}, 502
+    if not v["ok"]:
+        prevision.preorden_marcar(DB, pre["id"], "caducada", None, pre["granja"])
+        return {"ok": False, "mensaje": v["problem"]["text"]}, 409
+    pedido = v["pedido"]  # ponytail: one order; a pre-order never passes 27000 kg (KILOS_MAX_PEDIDO), so no split
+    try:
+        res = api["create_pedido"](granja=pedido["Granja"], fecha_pedido=pedido["FechaPedido"],
+                                   lote_granja=pedido["LoteGranja"], lines=flatten_lines(pedido),
+                                   metadata={"source": "watch-boot", "preorden": pre["id"]},
+                                   observaciones=pedido.get("Observaciones", ""))
+        creado = (res or {}).get("pedido") or {}
+        if creado.get("pedido_id") is None:
+            raise ValueError("brain no devolvio pedido_id")
+    except Exception:
+        app.logger.exception("watch preorden %s: create_pedido failed", pre["id"])
+        return {"ok": False, "mensaje": "No se pudo confirmar. Inténtalo por voz."}, 502
+    pid = creado["pedido_id"]
+    prevision.preorden_marcar(DB, pre["id"], "aceptada", pid, pre["granja"])
+    mensaje = _preorden_msg(pid, pre)
+    state = {"ModelName": "PedidoPienso", "Message_text": mensaje, "Message_voice": "Pedido creado.",
+             "ModelParms": {"Estado": "PP_CREATE", "Validado": "Si", "Pedido": [pedido], "PreordenId": pre["id"],
+                            "Creados": [{"pedido_id": pid, "kilos_totales": creado.get("kilos_totales")}],
+                            "PedidoId": pid}}
+    try:  # same row log_turn writes: watch-order history, the BI and the I9 in-transit check read it
+        with connect() as con:
+            con.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (t0, "PedidoPienso", "[BOOT] confirmar pre-orden", None, "PP_CREATE", mensaje, 200,
+                         int((time.time() - t0) * 1000), None, None, 1, json.dumps(state, ensure_ascii=False)))
+    except Exception:
+        app.logger.exception("watch preorden %s: turn log failed (order %s created)", pre["id"], pid)
+    try:
+        leds.finished(200, "PP_CREATE", True, None)  # ORDER animation
+    except Exception:
+        pass  # LEDs are decoration
+    return {"ok": True, "mensaje": mensaje}
 
 
 LOCAL_ADDRS = ("127.0.0.1", "::1")

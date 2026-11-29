@@ -58,7 +58,7 @@ aba "Silos" no painel interno, gráfico no BI, testes, deploy com `tools/unoq/de
                     prevision.py ──────────┘
                      │   estoque_hoy · dias_hasta_vacio · plazo · serie_14d · preorden
                      ▼
-        alerta? ── sim ─▶ Brain create_reminder("Los Almendros: te quedarás sin pienso en 3 días…")
+        alerta? ── sim ─▶ Brain create_reminder("Los Almendros: sin pienso en 3 días. Pedido: … BOOT confirma…")
                      │        + preorden(estado=pendiente) + alerta(granja, día)
                      ▼
  relógio ─"pedido"─▶ PedidoPienso: há pré-ordem pendente? → resumo + "¿Lo confirmo?" → "sí" → create_pedido
@@ -181,7 +181,9 @@ Para cada granja elegível (D5) com dados de nível:
    - o motivo no resultado é genérico ("Brain falló" / "Brain no respondió a tiempo"); o detalhe do erro vai só ao log.
 
 Texto do recordatorio (cabe na tela, sem jargão):
-`"{Nombre}: te quedarás sin pienso en {N} días. Abre «Pedido de pienso», ya está preparado."`
+`"{Nombre}: sin pienso en {N} días. Pedido: {kg} kg {Pienso} silo {S}. BOOT confirma, PWR rechaza."`
+(vários silos do mesmo pienso: `silos 2+3`; só o nome é cortado para caber em 120). A marca `BOOT confirma`
+(`prevision.MARCA_BOOT`) é o que o firmware usa para reconhecer a alarme de pré-ordem (§8).
 
 Falha do Brain no `create_reminder`: a pré-ordem fica `pendiente` (o agente ainda oferece) e a reserva é apagada
 → tenta de novo no próximo ciclo, **sem** criar outra pré-ordem (exceto timeout não confirmado: ver acima). Nunca derruba o coletor.
@@ -207,6 +209,29 @@ caminho que reconstrói `ModelParms` (hoje só `Pedido/Estado/Validado` e, no "s
 | Fala de outra granja | Ignora a pré-ordem (continua pendente) e segue o fluxo normal |
 
 I6: a criação continua exigindo `PP_CONFIRM` + `_es_si`; a pré-ordem só **preenche** o pedido.
+
+### Botões do relógio na alarme de pré-ordem
+
+O relógio só fala com o Brain, que não tem endpoint de "confirmar pré-ordem": o firmware chama **o nosso**
+servidor direto (`PREORDER_URL` em `watch_app.cpp`, `POST /watch/preorden` em `tools/unoq/serve.py`).
+
+| Botão (alarme visível com "BOOT confirma" no texto) | Comportamento |
+|---|---|
+| 1º BOOT | Mostra "¿Crear el pedido?" + "Pulsa BOOT otra vez" com o resumo na tela; arma por 10 s, depois desarma |
+| 2º BOOT em ≤ 10 s | `{"reminder_id", "accion": "confirmar"}` (15 s de timeout); mostra o `mensaje` do servidor (ou "No se pudo confirmar. Inténtalo por voz."), põe no chat e fecha a alarme avisando o Brain |
+| PWR | Fecha como hoje e, best effort (5 s), `accion: "rechazar"` |
+
+Servidor: header `X-Preorden-Token` comparado com `HACKEPS_WATCH_TOKEN` (`hmac.compare_digest`; sem a variável → 403
+sempre; vive em `~/hackeps-data/app.env`, `chmod 600`, carregado pelo `hackeps-app.service`). `alerta.reminder_id` →
+`preorden_id` → pré-ordem; um lock global serializa os pedidos. `confirmar`: só `pendiente`; revalida as linhas com
+`validate_pedido` no Brain real (falha de regra → 409 com a mensagem da regra + `caducada`; falha do Brain → 502
+genérico, detalhe só no log, a pré-ordem segue `pendiente`), cria com `create_pedido` (`flatten_lines`,
+`metadata {"source": "watch-boot", "preorden": id}`), marca `aceptada` + `pedido_id`, grava em `turns` a mesma forma
+do `log_turn` (`PP_CREATE`, `delete_conversation 1`, `Pedido` com `FechaPedido` + `Creados`: histórico, BI e I9 a
+veem) e anima `leds.ORDER`. Segunda `confirmar` de uma `aceptada` → a mesma mensagem, nunca cria de novo.
+`rechazar` → `descartada`. Desconhecida → 404; não pendente → 409. Sem `preorden_secret.h` (CI, repo público) o
+firmware compila com a função desligada e a alarme se comporta como qualquer recordatorio.
+I6 vale: o pedido só nasce depois do resumo na tela **e** de dois BOOT.
 
 ## 9. Painel interno (aba "Silos") e BI
 
@@ -368,6 +393,7 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 | 29/11 | §7–8 | Días: un único `pp_rules.dias_txt` = `max(1, floor(dias))` con singular/plural, en el recordatorio y en el agente | QA: 1,8 días eran "1 día" en el reloj y "2 días" en el agente |
 | 29/11 | §8–9 | Menores: si el usuario nombra una granja, se ofrece SU pre-orden (`preorden_pendiente(granja=…)`); `alerta` del BI falsa con `en_transito`; `requests.ConnectionError` tras enviar = timeout (se mira `list_reminders` antes de borrar la reserva) | QA |
 | 29/11 | §9 | BI: `cabe`/`puede_pedir` restan los kg de pedidos del reloj aún no entregados y cuentan solo silos del pienso actual (engorde: todos; madres: los del programa); `insights.granjas` lee `turns` una vez y agrupa por granja | Revisión, ítem 5 |
+| 29/11 | §7–8 | Confirmar a pré-ordem pela alarme com os botões: texto do recordatorio traz o resumo e "BOOT confirma, PWR rechaza." (≤ 120); `POST /watch/preorden` no `serve.py` (token `HACKEPS_WATCH_TOKEN`, fail closed, idempotente, linha em `turns`, LED ORDER); firmware: 2× BOOT em 10 s confirma, PWR rechaça, token em `preorden_secret.h` (gitignored); I3 ganha `watch_network.cpp`, `watch_runtime.cpp`, `watch_audio.cpp` (decisão do dono do desafio, BLUEPRINT §6) | Pedido do time: confirmar na própria alarme, sem abrir o agente por voz; a regra do desafio (confirmar depois do resumo) fica com os dois BOOT |
 
 ## 13. Riscos
 
