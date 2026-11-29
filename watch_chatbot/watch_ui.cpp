@@ -196,12 +196,15 @@ void uiTextCentered(const GFXfont *font, const String& utf8, int baselineY, uint
 }
 
 // Word wrap by pixel width. Returns the number of lines written.
+String uiFitText(const GFXfont *font, const String& utf8, int maxWidth);
+
 int uiWrap(const GFXfont *font, const String& utf8, int maxWidth, String lines[], int maxLines) {
   int count = 0;
   String current = "";
   String word = "";
   const String text = utf8 + "\n";
-  for (size_t i = 0; i < text.length() && count < maxLines; i++) {
+  size_t i = 0;
+  for (; i < text.length() && count < maxLines; i++) {
     const char c = text[i];
     if (c != ' ' && c != '\n') {
       word += c;
@@ -249,6 +252,9 @@ int uiWrap(const GFXfont *font, const String& utf8, int maxWidth, String lines[]
       lines[count++] = current;
       current = "";
     }
+  }
+  if (count > 0 && count >= maxLines && i < text.length()) {  // cut off: say so
+    lines[count - 1] = uiFitText(font, lines[count - 1] + "...", maxWidth);
   }
   return count;
 }
@@ -526,7 +532,7 @@ String sanitizeDisplayText(const String& input, bool keepLineBreaks) {
         i++;
         continue;
       }
-      if (next == 0xAC) {
+      if (next == 0xAC || next == 0xA0) {
         output += ' ';
         i++;
         continue;
@@ -536,6 +542,11 @@ String sanitizeDisplayText(const String& input, bool keepLineBreaks) {
     if (c == 0xE2 && (i + 2) < input.length()) {
       const uint8_t next1 = (uint8_t)input[i + 1];
       const uint8_t next2 = (uint8_t)input[i + 2];
+      if (next1 == 0x82 && next2 == 0xAC) {
+        output += "EUR";
+        i += 2;
+        continue;
+      }
       if (next1 == 0x80) {
         switch (next2) {
           case 0x93:
@@ -565,6 +576,9 @@ String sanitizeDisplayText(const String& input, bool keepLineBreaks) {
     }
 
     output += '?';
+    while ((i + 1) < input.length() && ((uint8_t)input[i + 1] & 0xC0) == 0x80) {
+      i++;  // one '?' per unsupported character, not per byte
+    }
   }
 
   output.replace("  ", " ");
@@ -1000,6 +1014,7 @@ void addChatMessage(const String& text, bool fromUser) {
 
   chatHistory[chatHistoryCount].text = message;
   chatHistory[chatHistoryCount].fromUser = fromUser;
+  chatHistory[chatHistoryCount].wrappedLines = -1;
   chatHistoryCount++;
   chatScrollOffset = 0;
   saveChatHistory();
@@ -1072,6 +1087,16 @@ void saveChatHistory() {
     serialized += '\n';
   }
 
+  // NVS strings max out near 4000 bytes: drop oldest lines so the write succeeds.
+  while (serialized.length() >= 3900) {
+    const int firstEnd = serialized.indexOf('\n');
+    if (firstEnd < 0) {
+      serialized = "";
+      break;
+    }
+    serialized.remove(0, firstEnd + 1);
+  }
+
   preferences.begin(CHAT_PREF_NAMESPACE, false);
   preferences.putString(CHAT_PREF_KEY, serialized);
   preferences.end();
@@ -1100,6 +1125,7 @@ void loadChatHistory() {
     if (line.length() >= 3 && line[1] == '\t') {
       chatHistory[chatHistoryCount].fromUser = (line[0] == 'U');
       chatHistory[chatHistoryCount].text = decodeChatText(line.substring(2));
+      chatHistory[chatHistoryCount].wrappedLines = -1;
       chatHistoryCount++;
     }
 
@@ -1140,8 +1166,12 @@ int chatBubbleHeightForMessage(int messageIndex) {
     return 0;
   }
 
-  String lines[CHAT_SPLIT_MAX_LINES];
-  const int lineCount = uiWrap(&WatchFontText, chatHistory[messageIndex].text, chatContentMaxWidth(chatHistory[messageIndex].fromUser), lines, CHAT_SPLIT_MAX_LINES);
+  int lineCount = chatHistory[messageIndex].wrappedLines;
+  if (lineCount < 0) {
+    String lines[CHAT_SPLIT_MAX_LINES];
+    lineCount = uiWrap(&WatchFontText, chatHistory[messageIndex].text, chatContentMaxWidth(chatHistory[messageIndex].fromUser), lines, CHAT_SPLIT_MAX_LINES);
+    chatHistory[messageIndex].wrappedLines = lineCount;
+  }
   if (lineCount <= 0) {
     return 0;
   }
@@ -1395,12 +1425,25 @@ void renderChatScreen() {
   }
 }
 
+static uint32_t statusSetMs = 0;
+
 void setStatusMessage(const String& text, uint16_t color) {
   statusText = sanitizeDisplayText(text, false);
   statusColor = color;
+  statusSetMs = millis();
   if (uiMode == UI_MODE_CHAT) {
     renderChatScreen();
   }
+}
+
+// Called from loop(): one-shot statuses give way to the idle hint after 4 s.
+void expireStatusMessage() {
+  if (statusText.length() == 0 || appState != STATE_IDLE || uiMode != UI_MODE_CHAT ||
+      (millis() - statusSetMs) < 4000 || statusText.startsWith("Actualizando") ||
+      statusText.startsWith("Reiniciando")) {
+    return;
+  }
+  showIdlePrompt();
 }
 
 void showIdlePrompt() {
@@ -1421,12 +1464,14 @@ String maskedPassword(const String& value) {
 }
 
 void loadWiFiCredentials() {
-  const String firmwareSignature = ESP.getSketchMD5();
+  // Keyed on the compiled-in defaults (not the sketch MD5) so an OTA with the
+  // same defaults keeps the network chosen on the watch.
+  const String firmwareSignature = String(DEFAULT_WIFI_SSID) + "\n" + DEFAULT_WIFI_PASS;
 
   preferences.begin(WIFI_PREF_NAMESPACE, false);
   const String savedFirmwareSignature = preferences.getString(WIFI_PREF_FIRMWARE_KEY, "");
-  if (firmwareSignature.length() > 0 && firmwareSignature != savedFirmwareSignature) {
-    // A newly uploaded sketch must use the Wi-Fi values compiled into it.
+  if (firmwareSignature != savedFirmwareSignature) {
+    // A sketch with new compiled-in Wi-Fi values must use them.
     preferences.putString(WIFI_PREF_SSID_KEY, DEFAULT_WIFI_SSID);
     preferences.putString(WIFI_PREF_PASS_KEY, DEFAULT_WIFI_PASS);
     preferences.putString(WIFI_PREF_FIRMWARE_KEY, firmwareSignature);
@@ -1656,6 +1701,11 @@ void renderCurrentUi() {
 }
 
 void startWiFiSelection() {
+  // Called from the upload task on connect failure: never touch the UI there.
+  if (uiMode == UI_MODE_CHAT && configuredWifiSsid.length() > 0 && appState != STATE_IDLE) {
+    wifiStatusMessage = "Sin WiFi";
+    return;
+  }
   uiMode = UI_MODE_WIFI_LIST;
   wifiSelectedNetworkIndex = -1;
   wifiPasswordInput = configuredWifiPass;
@@ -1801,7 +1851,9 @@ bool handleWifiUiTouch() {
                 renderCurrentUi();
                 return true;
               case 3:
-                wifiPasswordInput += " ";
+                if (wifiPasswordInput.length() < 63) {  // WPA2 max
+                  wifiPasswordInput += " ";
+                }
                 renderCurrentUi();
                 return true;
               case 4:
@@ -1826,7 +1878,9 @@ bool handleWifiUiTouch() {
             for (int col = 0; col < count; col++) {
               const int keyX = 12 + (col * (keyWidth + WIFI_KEY_GAP));
               if (x >= keyX && x <= (keyX + keyWidth)) {
-                wifiPasswordInput += rowText[col];
+                if (wifiPasswordInput.length() < 63) {  // WPA2 max
+                  wifiPasswordInput += rowText[col];
+                }
                 renderCurrentUi();
                 return true;
               }

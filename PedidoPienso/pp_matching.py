@@ -40,14 +40,17 @@ def strip_accents(texto):
 def words_to_digits(texto):
     """'treinta y cuatro mil trescientos' -> '34300'. Texto ya normalizado."""
     out, total, actual, en_numero = [], 0, 0, False
-    for tok in texto.split():
+    toks = texto.split()
+    for i, tok in enumerate(toks):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
         if tok in UNIDADES:
             actual += UNIDADES[tok]
             en_numero = True
         elif tok == "mil":
             total += (actual or 1) * 1000
             actual, en_numero = 0, True
-        elif tok == "y" and en_numero:
+        elif tok == "y" and en_numero and ((UNIDADES.get(toks[i - 1], 0) in range(20, 100, 10) and 1 <= UNIDADES.get(nxt, 0) <= 9)
+                                             or (toks[i - 1] == "mil" and UNIDADES.get(nxt, 0) >= 100)):
             continue
         else:
             if en_numero:

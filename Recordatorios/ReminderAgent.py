@@ -137,7 +137,8 @@ class ReminderAgent:
 
     def is_exit_request(self):
         text = plain_text(self.userMessageText)
-        return text in EXIT_WORDS or text.startswith("salir")
+        # "salir a correr mañana" is a reminder, not an exit.
+        return text in EXIT_WORDS or bool(re.match(r"salir\s+(del?|ya|ahora|por favor|gracias)\b", text))
 
     def summary(self, reminder, moment):
         """One fact per line for the watch screen, ending in what to say."""
@@ -158,6 +159,12 @@ class ReminderAgent:
         llm = self.chatGPTResponse if isinstance(self.chatGPTResponse, dict) else {}
         llm_parms = llm.get("ModelParms") if isinstance(llm.get("ModelParms"), dict) else {}
         prev_parms = self.previous_parms()
+        if not llm.get("ModelParms") and not self.is_exit_request() \
+                and plain_text(self.userMessageText) not in YES_WORDS | NO_WORDS:
+            # No usable LLM output (e.g. serve.py's fallback when the LLM is down): keep the state, ask again.
+            self.chatGPTResponse = copy.deepcopy(self.prevState)
+            self.set_message("No te he entendido. ¿Puedes repetirlo?", "No te he entendido. Repítelo.")
+            return
 
         proposed = str(llm_parms.get("Estado") or "").strip().upper()
         if proposed not in self.VALID_STATES:
@@ -294,7 +301,7 @@ class ReminderAgent:
             if self.logger:
                 self.logger.exception("[Recordatorios] create_reminder fallo")
             parms["Estado"] = "REM_CONFIRM"
-            parms["Validado"] = "No"
+            parms["Validado"] = "Si"  # keep the confirmed snapshot: one "sí" retries
             self.set_message("No he podido crearlo. ¿Lo intento otra vez?", "No he podido crearlo.")
             return
 

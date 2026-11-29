@@ -179,6 +179,7 @@ struct UploadResult {
 struct ChatMessage {
   String text;
   bool fromUser;
+  int wrappedLines = -1;  // cached uiWrap line count, -1 = not computed
 };
 
 struct TouchPoint {
@@ -359,6 +360,7 @@ void updateIdleClockDisplay();
 void renderChatScreen();
 void setStatusMessage(const String& text, uint16_t color = RGB565_WHITE);
 void showIdlePrompt();
+void expireStatusMessage();
 void loadWiFiCredentials();
 void saveWiFiCredentials(const String& ssid, const String& password);
 void scanWiFiNetworks();
@@ -443,6 +445,6 @@ void handleHeldVolumeButtons();
 void initializeWatchApplication();
 void runWatchApplicationLoop();
 
-// Over-the-air updates with rollback (watch_ota.cpp).
+// Over-the-air updates (watch_ota.cpp); no custom rollback.
 void otaSetup();
 void otaLoop();

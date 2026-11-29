@@ -13,6 +13,8 @@ ALUCINACIONES = (
     "subtitulos realizados por la comunidad de amara org", "subtitulos por la comunidad de amara org",
     "gracias por ver el video", "no olvides suscribirte", "suscribete", "musica", "aplausos", "risas",
 )
+# Si el texto EMPIEZA así (o contiene "amara org"), es una alucinación aunque traiga palabras de más.
+PREFIJOS = ("subtitulos realizados por", "subtitulos por", "gracias por ver", "no olvides suscribirte", "suscribete")
 RELLENO = {"eh", "ehh", "ah", "ahh", "em", "mm", "mmm", "hm", "hmm", "este", "pues", "bueno", "o", "a", "y"}
 
 
@@ -24,7 +26,10 @@ def _plano(texto):
 
 def es_ruido(texto):
     """True si el texto no trae nada que decir: vacío, muletillas o una alucinación conocida."""
-    t = " " + _plano(texto) + " "
+    plano = _plano(texto)
+    if plano.startswith(PREFIJOS) or " amara org" in " " + plano:
+        return True
+    t = " " + plano + " "
     for frase in ALUCINACIONES:
         t = t.replace(" " + frase + " ", " ")
     return all(p in RELLENO for p in t.split())

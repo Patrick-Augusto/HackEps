@@ -22,7 +22,7 @@ QUESTION_FIRST = {"que", "cual", "cuanto", "cuantos", "cuanta", "como", "donde",
 CONFIRM_FIRST = YES_FIRST | {"confirmo", "confirma", "correcto"}
 # Peticiones de otro agente: se reconoce sin el LLM.
 OTRO_AGENTE = re.compile(r"\b(recuerdame|recordatorio|recordar|alarma|avisame|despiertame|temporizador)\b")
-MENOS = re.compile(r"\bmenos (de )?\d")
+MENOS = re.compile(r"(?<!\bno )(?<!\bal )\bmenos (de )?\d")  # "no menos de 6000" / "al menos 6000" no son negativos
 
 
 def _es_si(texto):
@@ -121,6 +121,9 @@ class PedidoPiensoAgent:
             return self.build_default_state()
 
         if str(previous_state.get("ModelName") or "").strip() != self.AGENT_NAME:
+            return self.build_default_state()
+
+        if not isinstance(previous_state.get("ModelParms"), dict):
             return self.build_default_state()
 
         return previous_state
@@ -222,6 +225,13 @@ class PedidoPiensoAgent:
             "Message_text": str(llm.get("Message_text") or ""),
             "Message_voice": str(llm.get("Message_voice") or ""),
         }
+        misma = not pedidos or _esencia(pedidos) == _esencia(prev_pedidos)
+        # un "sí" con un pedido sin líneas y misma granja no enmienda nada (reemisión vacía del LLM)
+        sin_enmienda = misma or (not _esencia(pedidos) and {p["Granja"] for p in pedidos} <= {"", (prev_pedidos or [{}])[0].get("Granja")})
+        # ponytail: los ya creados solo valen para el mismo pedido (reintento, pregunta, silencio). Un "no" o un
+        # pedido cambiado se crea entero: conservarlos saltaría los primeros N del pedido nuevo (quedan en Brain).
+        if prev.get("Creados") and (texto in YES_WORDS or (sin_enmienda and texto not in NO_WORDS)):
+            self.chatGPTResponse["ModelParms"]["Creados"] = list(prev["Creados"])
 
         if texto in EXIT_WORDS or propuesto == "PP_EXIT":
             self._set_state("PP_EXIT")
@@ -238,19 +248,16 @@ class PedidoPiensoAgent:
                 self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
 
-        if confirmando and (texto in YES_WORDS or (propuesto == "PP_CREATE" and _es_si(texto))):
+        if confirmando and (texto in YES_WORDS or (propuesto == "PP_CREATE" and _es_si(texto) and sin_enmienda)):
             # Se crea lo que el usuario vio en el resumen, no la reemision del LLM.
             self._validate_and_route(prev_pedidos, crear=True)
-            # ponytail: los ya creados solo sobreviven al reintento del "sí"; si el usuario cambia el pedido
-            # tras un fallo parcial, el nuevo pedido se crea entero (los creados quedan en Brain).
-            self.chatGPTResponse["ModelParms"]["Creados"] = list(prev.get("Creados") or [])
             return
         if confirmando and texto in NO_WORDS:
             self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
             self._set_state("PP_CAPTURE")
             self.set_message("De acuerdo. ¿Qué quieres cambiar?", "¿Qué quieres cambiar?")
             return
-        if confirmando and (not pedidos or _esencia(pedidos) == _esencia(prev_pedidos)):
+        if confirmando and misma:
             # Ni sí, ni no, ni un cambio: se vuelve a preguntar, diciendo qué hace falta.
             self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
             self._set_state("PP_CONFIRM", "Si")

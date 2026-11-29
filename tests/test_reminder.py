@@ -130,7 +130,7 @@ class ReminderConfirmationTest(unittest.TestCase):
         brain = FakeReminderBrain(fail_create=True)
         r = turn(brain, self.confirm, "si", "REM_CREATE", fecha=self.fecha, hora="10:00", texto="Silo 2")
         self.assertEqual(estado(r), "REM_CONFIRM")
-        self.assertEqual(r["agent_state"]["ModelParms"]["Validado"], "No")
+        self.assertEqual(r["agent_state"]["ModelParms"]["Validado"], "Si")  # one "sí" retries
         self.assertNotIn("Creado", r["reply"])
         self.assertFalse(r["delete_conversation"])
 
