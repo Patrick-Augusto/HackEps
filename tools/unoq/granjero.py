@@ -83,7 +83,7 @@ def bi(hoy=None, ahora=None):
             "fecha_etapa": (hoy + timedelta(days=info["dias_etapa"])).isoformat() if info.get("dias_etapa") else None,
             "cabe": cabe, "puede_pedir": cabe is not None and cabe >= KILOS_MIN_PEDIDO,
             "capacidad_silos": capacidad, "silos": len(g["silos"]),
-            "tmax": max((d["tmax"] for d in g["clima"]), default=None),
+            "tmax": max((d["tmax"] for d in g["clima"] if d["tmax"] is not None), default=None),  # Open-Meteo puede dar null
             "pedidos_kg": sum(p["kilos"] for p in g["pedidos"]), "pedidos": len(g["pedidos"]),
             "avisos": g["avisos"], "prevision": _prevision(g, ahora),
         })

@@ -251,5 +251,20 @@ class VerificarAhoraTest(unittest.TestCase):
         self.assertFalse(hasattr(dashboard, "motivo_no_elegible"))
 
 
+class GranjeroNullWeatherTest(unittest.TestCase):
+    def test_null_tmax_does_not_break_the_bi(self):
+        from tools.unoq import granjero
+        with sqlite3.connect(serve.DB) as con:
+            from tools.unoq import collector
+            con.executescript(collector.SCHEMA)
+            con.execute("INSERT OR REPLACE INTO farms VALUES ('0099','Prueba','LLEIDA','ENGORDE',1)")
+            con.execute("DELETE FROM aux_clima")
+            con.execute("INSERT INTO aux_clima VALUES ('LLEIDA', date('now'), NULL, NULL, 0)")
+        r = serve.app.app.test_client().get("/granja/api/bi")
+        self.assertEqual(r.status_code, 200)
+        g = [x for x in r.get_json()["granjas"] if x["granja"] == "0099"][0]
+        self.assertIsNone(g["tmax"])
+
+
 if __name__ == "__main__":
     unittest.main()
