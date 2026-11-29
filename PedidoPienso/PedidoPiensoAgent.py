@@ -222,6 +222,8 @@ class PedidoPiensoAgent:
             "Message_text": str(llm.get("Message_text") or ""),
             "Message_voice": str(llm.get("Message_voice") or ""),
         }
+        if prev.get("PreordenId") is not None:  # del estado anterior, nunca del LLM
+            self.chatGPTResponse["ModelParms"]["PreordenId"] = prev["PreordenId"]
 
         if texto in EXIT_WORDS or propuesto == "PP_EXIT":
             self._set_state("PP_EXIT")
@@ -238,12 +240,23 @@ class PedidoPiensoAgent:
                 self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
 
+        if not prev_pedidos and (prev.get("Estado") or "PP_WAITING_REQUEST") == "PP_WAITING_REQUEST" \
+                and self._ofrecer_preorden(pedidos):
+            return
+
         if confirmando and (texto in YES_WORDS or (propuesto == "PP_CREATE" and _es_si(texto))):
             # Se crea lo que el usuario vio en el resumen, no la reemision del LLM.
             self._validate_and_route(prev_pedidos, crear=True)
             # ponytail: los ya creados solo sobreviven al reintento del "sí"; si el usuario cambia el pedido
             # tras un fallo parcial, el nuevo pedido se crea entero (los creados quedan en Brain).
             self.chatGPTResponse["ModelParms"]["Creados"] = list(prev.get("Creados") or [])
+            return
+        if confirmando and texto in NO_WORDS and prev.get("PreordenId") is not None:
+            self._marcar_preorden(prev["PreordenId"], "descartada")
+            self.chatGPTResponse["ModelParms"].pop("PreordenId", None)
+            self.chatGPTResponse["ModelParms"]["Pedido"] = []
+            self._set_state("PP_CAPTURE")
+            self.set_message("De acuerdo. ¿Qué quieres pedir?", "¿Qué quieres pedir?")
             return
         if confirmando and texto in NO_WORDS:
             self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
@@ -279,10 +292,55 @@ class PedidoPiensoAgent:
 
         self._validate_and_route(pedidos, crear=False)
 
+    def _ofrecer_preorden(self, pedidos):
+        """Conversación nueva con una pre-orden pendiente (SDD_PREVISION §8): se rellena el pedido y se pregunta.
+        Nunca crea: el "sí" pasa por PP_CONFIRM como cualquier pedido (I6). True si la ofrece."""
+        if "preorden_pendiente" not in self.brain_api:
+            return False
+        try:
+            pre = self.brain_api["preorden_pendiente"]()
+            if not pre:
+                return False
+            # Las líneas propias del usuario mandan; otra granja deja la pre-orden pendiente.
+            if any(p.get("Lineas") for p in pedidos) or any(
+                    p.get("Granja") and self._resolve_farm(p["Granja"]) != pre["granja"] for p in pedidos):
+                return False
+            resultado = self.validatePedido([dict(default_pedido(), Granja=pre["granja"], Lineas=pre["lineas"])])
+        except Exception:
+            self._log_error("preorden")
+            return False
+        if not resultado["ok"]:
+            self._marcar_preorden(pre["id"], "caducada")
+            return False
+        parms = self.chatGPTResponse["ModelParms"]
+        parms["Pedido"] = resultado["pedidos"]
+        parms["PreordenId"] = pre["id"]
+        self._set_state("PP_CONFIRM", "Si")
+        texto, _ = resumen(resultado["pedido"], resultado["pedidos"])
+        nombre = pre.get("nombre") or "la granja {}".format(pre["granja"])
+        dias = pre.get("dias_hasta_vacio")
+        aviso = ""
+        if dias is not None:
+            n = max(1, round(dias))
+            aviso = "Te quedarías sin pienso en {} {}. ".format(n, "día" if n == 1 else "días")
+        filas = texto.split("\n")[1:-1]  # sin "Granja..., lote" ni "¿Confirmo?": va en la frase
+        self.set_message("Tengo preparado un pedido para {}:\n{}\n{}¿Lo confirmo? Di sí o no.".format(
+            nombre, "\n".join(filas), aviso), "Tengo un pedido preparado para {}. ¿Lo confirmo?".format(nombre))
+        return True
+
+    def _marcar_preorden(self, id, estado, pedido_id=None):
+        try:
+            self.brain_api["preorden_marcar"](id, estado, pedido_id)
+        except Exception:
+            self._log_error("preorden_marcar")  # la pre-orden queda pendiente; la conversación sigue
+
     def _validate_and_route(self, pedidos, crear, en_curso=False):
         resultado = self.validatePedido(pedidos)
         parms = self.chatGPTResponse["ModelParms"]
         parms["Pedido"] = resultado["pedidos"]
+        prev_granja = (self._normalize_pedidos(self._prev_parms().get("Pedido")) or [{}])[0].get("Granja")
+        if resultado["pedido"].get("Granja") != prev_granja:
+            parms.pop("PreordenId", None)  # cambió de granja: ya no es la pre-orden
         parms.pop("Sugerencia", None)
         problema = resultado["problem"]
         sugerencia = (resultado["info"] or {}).get("sugerencia")
@@ -353,6 +411,8 @@ class PedidoPiensoAgent:
         parms["Creados"] = creados
         ids = [c["pedido_id"] for c in creados]
         parms["PedidoId"] = ids[0] if len(ids) == 1 else ids
+        if parms.get("PreordenId") is not None:
+            self._marcar_preorden(parms["PreordenId"], "aceptada", parms["PedidoId"])
         kilos = [c["kilos_totales"] for c in creados]
         kilos_txt = fmt_kg(sum(kilos)) if None not in kilos else "?"
         if len(ids) == 1:
