@@ -1,5 +1,5 @@
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from Recordatorios.ReminderAgent import ReminderAgent, now_spain
 
@@ -210,6 +210,63 @@ class ReminderExitListCancelTest(unittest.TestCase):
             r = turn(self.brain, cap["agent_state"], "que recordatorios tengo", st)  # LLM drops the Reminder
             self.assertEqual(r["agent_state"]["ModelParms"]["Reminder"], captured, st)
         self.assertEqual(self.brain.created, [])
+
+
+class HoraPasadaYOtroAgenteTest(unittest.TestCase):
+    """Conversación real (29/11 10:14-10:18): "alarma en 30 segundos" quedó en 10:15; tras pasar la hora,
+    cada frase (incluso preguntas de granjas) respondía "10:15 ya ha pasado. Dime una fecha futura"."""
+
+    def setUp(self):
+        self.brain = FakeReminderBrain()
+
+    def _estado_con(self, momento, estado="REM_CAPTURE", validado="No"):
+        return {"ModelName": "Recordatorios", "ModelParms": {
+            "Estado": estado, "Validado": validado, "Lista": [],
+            "Reminder": {"ReminderId": "", "Texto": "", "Fecha": momento.strftime("%d-%m-%Y"),
+                         "Hora": momento.strftime("%H:%M"), "Tono": "tono1"}}}
+
+    def test_past_reminder_is_discarded_once(self):
+        pasado = now_spain() - timedelta(minutes=3)
+        r = turn(self.brain, self._estado_con(pasado), "quiero otra cosa", "REM_WAITING_REQUEST",
+                 fecha=pasado.strftime("%d-%m-%Y"), hora=pasado.strftime("%H:%M"))
+        self.assertIn("ya pasó y lo he descartado", r["reply"])
+        self.assertEqual((estado(r), r["agent_state"]["ModelParms"]["Reminder"]["Hora"]), ("REM_WAITING_REQUEST", ""))
+        r2 = turn(self.brain, r["agent_state"], "¿qué puedo hacer?", "REM_WAITING_REQUEST")
+        self.assertNotIn("ya ha pasado", r2["reply"])
+        self.assertEqual(self.brain.created, [])
+
+    def test_past_reminder_at_confirmation_is_discarded_too(self):
+        pasado = now_spain() - timedelta(minutes=1)
+        r = turn(self.brain, self._estado_con(pasado, "REM_CONFIRM", "Si"), "sí", "REM_CREATE",
+                 fecha=pasado.strftime("%d-%m-%Y"), hora=pasado.strftime("%H:%M"))
+        self.assertIn("ya pasó", r["reply"])
+        self.assertEqual(self.brain.created, [])
+
+    def test_farm_questions_are_redirected_and_stale_reminder_dropped(self):
+        pasado = now_spain() - timedelta(minutes=2)
+        r = turn(self.brain, self._estado_con(pasado), "¿Cómo va la Granja 9?", "REM_WAITING_REQUEST",
+                 fecha=pasado.strftime("%d-%m-%Y"), hora=pasado.strftime("%H:%M"))
+        self.assertTrue(r["reply"].startswith("Eso es de Pedido de pienso."), r["reply"])
+        self.assertEqual(r["agent_state"]["ModelParms"]["Reminder"]["Hora"], "")
+        r = turn(self.brain, None, "Quiero realizar un pedido.", "REM_WAITING_REQUEST")
+        self.assertTrue(r["reply"].startswith("Eso es de Pedido de pienso."), r["reply"])
+
+    def test_reminder_about_an_order_is_still_ours(self):
+        manana = (now_spain() + timedelta(days=1)).strftime("%d-%m-%Y")
+        r = turn(self.brain, None, "recuérdame hacer un pedido de pienso mañana a las diez", "REM_CAPTURE",
+                 fecha=manana, hora="10:00", texto="Hacer un pedido de pienso")
+        self.assertEqual(estado(r), "REM_CONFIRM")
+
+    def test_in_30_seconds_moves_to_a_safe_minute(self):
+        # El LLM puede dar el minuto actual o el siguiente: los dos acaban en un minuto seguro.
+        for segundos in (0, 40):
+            pronto = now_spain() + timedelta(seconds=segundos)
+            r = turn(self.brain, None, "alarma en 30 segundos", "REM_CAPTURE",
+                     fecha=pronto.strftime("%d-%m-%Y"), hora=pronto.strftime("%H:%M"))
+            self.assertEqual(estado(r), "REM_CONFIRM", segundos)
+            rem = r["agent_state"]["ModelParms"]["Reminder"]
+            cuando = datetime.strptime(rem["Fecha"] + " " + rem["Hora"], "%d-%m-%Y %H:%M")
+            self.assertGreaterEqual((cuando - now_spain()).total_seconds(), 120, segundos)
 
 
 if __name__ == "__main__":
