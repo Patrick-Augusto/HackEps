@@ -755,5 +755,40 @@ class CambioDeGranjaTest(unittest.TestCase):
         self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["LoteGranja"], "03")
 
 
+class ConsultaDuranteConfirmacionTest(unittest.TestCase):
+    """Prueba por curl (29/11 09:58, A14): en "¿Confirmo?" se preguntó "¿Qué granjas tengo?" y el pedido perdió
+    las líneas; "¿Cómo va el pedido?" volvía a proponer de cero."""
+
+    def _confirmar(self):
+        out, _ = turn("granja 1, 5000 kilos de CC-21 al silo 1", llm("PP_CAPTURE", pedido("0001", ("CC-21", [(5000, 1)]))))
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        return out["agent_state"]
+
+    def test_info_questions_keep_the_order_and_the_confirmation(self):
+        state = self._confirmar()
+        for frase, estado, granja_llm in (("¿Qué granjas tengo?", "PP_INFO_FARMS", "0001"),
+                                          ("¿Cuántos silos tiene la granja 2?", "PP_INFO_SILOS", "2"),
+                                          ("¿Qué pienso toca en la granja 1?", "PP_INFO_PROGRAM", "1")):
+            out, api = turn(frase, llm(estado, pedido(granja_llm)), prev=state)
+            parms = out["agent_state"]["ModelParms"]
+            self.assertEqual((parms["Estado"], parms["Validado"]), ("PP_CONFIRM", "Si"), frase)
+            self.assertEqual(parms["Pedido"][0]["Lineas"][0]["Pienso"], "CC-21", frase)
+            self.assertTrue(out["reply"].endswith("¿Confirmo el pedido? Di sí o no."), frase)
+            state = out["agent_state"]
+        self.assertIn("Silos de 0002", turn("¿Cuántos silos tiene la granja 2?", llm("PP_INFO_SILOS", pedido("2")),
+                                            prev=self._confirmar())[0]["reply"])
+        out, _ = turn("¿Cómo va el pedido?", llm("PP_INFO_PEDIDO", pedido("0001")), prev=state)
+        self.assertIn("CC-21 5000 kg silo 1", out["reply"])
+        out, api = turn("sí", llm("PP_CREATE", pedido("0001")), prev=out["agent_state"])
+        self.assertEqual(len(api["created"]), 1)
+
+    def test_info_question_while_capturing_keeps_partial_order(self):
+        cap, _ = turn("granja 6, 6000 al silo 2", llm("PP_CAPTURE", pedido("0006", ("", [(6000, 2)]))))
+        out, _ = turn("¿Qué granjas tengo?", llm("PP_INFO_FARMS", pedido("0006")), prev=cap["agent_state"])
+        linea = out["agent_state"]["ModelParms"]["Pedido"][0]["Lineas"][0]
+        self.assertEqual(linea["LineasPienso"][0]["Kilos"], "6000")
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+
+
 if __name__ == "__main__":
     unittest.main()
