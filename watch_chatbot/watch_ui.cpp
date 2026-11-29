@@ -1257,6 +1257,27 @@ void drawReminderOverlay() {
   // Full-screen alarm in straw: big time, the text, and how to close it.
   uiScreenBg = uiColorStraw();
   gfx->fillScreen(uiScreenBg);
+
+  // Pre-order alarm: the order summary is what BOOT confirms, so it gets the room the clock had.
+  if (isPreorderReminder()) {
+    uiText(&WatchFontSmall, preorderArmedMs ? "¿Crear el pedido?" : "Pedido de pienso", UI_MARGIN + 6, 96,
+           uiColorInk(), uiScreenBg);
+    String lines[6];
+    const int count = uiWrap(&WatchFontText, reminderOverlay.text, gfx->width() - UI_MARGIN * 2, lines, 6);
+    for (int i = 0; i < count; i++) {
+      uiText(&WatchFontText, lines[i], UI_MARGIN + 4, 156 + i * 40, uiColorInk(), uiScreenBg);
+    }
+    if (preorderSending) {
+      uiPill("Creando pedido...", uiColorInk(), uiColorStraw());
+    } else if (preorderArmedMs) {
+      uiPill("Pulsa BOOT otra vez", uiColorOxide(), uiColorChalk());
+    } else {
+      uiPill("BOOT sí · PWR no", uiColorInk(), uiColorStraw());
+    }
+    drawBatteryIndicator();
+    return;
+  }
+
   uiText(&WatchFontSmall, "Aviso", UI_MARGIN + 6, 96, uiColorInk(), uiScreenBg);
 
   // scheduledAt arrives as ISO ("2026-11-28T17:00:00") or "2026-11-28 17:00".

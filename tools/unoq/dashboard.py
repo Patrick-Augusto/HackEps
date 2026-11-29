@@ -1,16 +1,19 @@
 """Monitoring page for the UNO Q server: activity, conversations, orders, Brain data, silos, logs.
 
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
-The only writes are POST /silos/nivel (a manual silo level) and POST /silos/verificar ("Verificar ahora": runs the
-alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md §9.
+The only writes are POST /silos/nivel (a manual silo level), POST /silos/verificar ("Verificar ahora": runs the
+alert job, which may send one reminder per farm and day) and POST /silos/prueba ("Enviar alerta de prueba": demo,
+leaves one farm with ~1 day of feed and re-sends its alert today), docs/SDD_PREVISION.md §9.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
 Auth: one token, $HACKEPS_DASH_TOKEN (EnvironmentFile= in hackeps-dash.service). Without it every page answers with
 the login form; type the token there (POST /silos/login sets an HttpOnly, SameSite=Strict cookie) or send
 "Authorization: Bearer <T>". The token never travels in a URL: ?token= is ignored (werkzeug and journald log URLs,
 and the Logs tab shows journald). Unset = read pages open (warns at startup), writes fail closed (403).
-Bind address: HACKEPS_DASH_HOST (default 0.0.0.0).
+Bind address: HACKEPS_DASH_HOST (default 0.0.0.0). With HACKEPS_DASH_HOST=127.0.0.1 and no token the panel
+runs without a password (writes included): reach it with `adb forward tcp:8080 tcp:8080` -> http://localhost:8080.
 """
 import hmac
+import json
 import logging
 import math
 import os
@@ -47,8 +50,21 @@ def token_ok(value):
     return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").strip().encode())
 
 
+def solo_local():
+    """No token and bound to loopback: only someone on the board itself (or through `adb forward`) reaches the
+    panel, so it runs without a password, writes included. On 0.0.0.0 without a token, writes stay closed."""
+    if os.environ.get("HACKEPS_DASH_TOKEN") or os.environ.get("HACKEPS_DASH_HOST", "0.0.0.0") not in (
+            "127.0.0.1", "localhost", "::1"):
+        return False
+    # The bind address alone is not proof: the request itself must come from the board, not through a proxy/tunnel.
+    proxied = any(request.headers.get(h) for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+    return request.remote_addr in ("127.0.0.1", "::1") and not proxied
+
+
 def autorizado():
     """Cookie from /silos/login, Bearer header, or the form field. Never the query string."""
+    if solo_local():
+        return True
     bearer = request.headers.get("Authorization", "")
     return any(token_ok(t) for t in (request.cookies.get("dash_token"), request.form.get("token"),
                                      bearer[7:] if bearer.startswith("Bearer ") else ""))
@@ -128,6 +144,7 @@ def brain_api():
 
 now = datetime.now  # tests pin the clock (the job only alerts 08:00-21:00)
 ULTIMA = {}  # ponytail: last "Verificar ahora" result in memory, lost on restart; the alerta table keeps the record
+PRUEBA = {}  # last "Enviar alerta de prueba" message, same ponytail
 
 
 def silos_view(ahora=None):
@@ -135,6 +152,7 @@ def silos_view(ahora=None):
     out = []
     for f in insights.granjas(DB):
         g = dict(granja=f["granja"], nombre=f["nombre"], motivo=prevision.motivo_no_elegible(f), silos=[])
+        g["elegible"] = g["motivo"] is None  # the test-alert button: motivo is overwritten below (sin datos, en camino)
         out.append(g)
         if g["motivo"]:
             g["estado"] = "no elegible"
@@ -223,7 +241,7 @@ def index():
         ctx["farms"], ctx["peak_kg"] = farms_view()
         ctx["fecha_corta"] = insights.fecha_corta
     elif tab == "silos":
-        ctx["silos"], ctx["ultima"] = silos_view(), ULTIMA
+        ctx["silos"], ctx["ultima"], ctx["prueba"] = silos_view(), ULTIMA, PRUEBA
         ctx["preordenes"] = rows("""SELECT ts, granja, kilos, json_extract(lineas, '$[0].Pienso') AS pienso, estado,
                                     fecha_entrega FROM preorden ORDER BY ts DESC LIMIT 10""")
         ctx["alertas"] = rows("SELECT dia, granja, reminder_id FROM alerta ORDER BY dia DESC, ts DESC LIMIT 10")
@@ -285,6 +303,27 @@ def silos_verificar():
     return redirect("/?tab=silos", 303)
 
 
+@dash.route("/silos/prueba", methods=["POST"])
+def silos_prueba():
+    """Demo button: prevision.disparar_prueba for one eligible farm (overrides I7 and the 08-21 window, never I9).
+    The message is built from the DB (farm name, pre-order lines, verificar's motivo), never from the form."""
+    if not mismo_origen() or not autorizado():
+        abort(403)
+    ahora = now()
+    r = prevision.disparar_prueba(request.form.get("granja", ""), ahora, brain_api(), DB)
+    if r is None:
+        return "Alerta no enviada: la granja no existe o no entra en la previsión.", 400
+    ok = r["motivo"] == "recordatorio enviado"
+    if ok:
+        pre = rows("SELECT lineas FROM preorden WHERE id = ?", (r["preorden_id"],))
+        texto = "Alerta enviada a %s: %s. Mira el reloj." % (
+            r["nombre"], prevision.resumen(json.loads(pre[0]["lineas"])) if pre else "pre-orden")
+    else:
+        texto = "Alerta no enviada a %s: %s." % (r["nombre"], r["motivo"] or r["estado"])
+    PRUEBA.update(ts=ahora.timestamp(), ok=ok, texto=texto)
+    return redirect("/?tab=silos", 303)
+
+
 PAGE = """<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
@@ -335,6 +374,11 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
 .farm h2 { margin-bottom:2px; } .estado { font-size:15px; font-weight:600; margin-left:10px; }
 .estado.alerta { color:var(--oxide); } .estado.ok { color:var(--field); } .estado.sin { color:var(--straw); }
 .estado.en { color:var(--dust); }
+form.prueba { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; margin:6px 0 10px; }
+form.prueba button { padding:5px 14px; border:1px dashed var(--straw); color:var(--straw); }
+form.prueba button:hover { background:#3a2f17; }
+.aviso { border-left:3px solid var(--oxide); padding:6px 0 6px 12px; margin:10px 0 4px; max-width:820px; }
+.aviso.ok { border-left-color:var(--field); }
 @media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } .tile { padding-right:16px; margin-right:16px; } }
 </style></head><body>
 <header>
@@ -443,6 +487,8 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
   {% if autorizado %}<form method="post" action="/silos/verificar" class="verificar">
     <button>Verificar ahora</button>
     <span class="muted">Avisa al reloj de las granjas en alerta, como mucho una vez al día por granja.</span></form>{% endif %}
+  {% if prueba %}<p class="aviso {{ 'ok' if prueba.ok else '' }}" role="status">{{ prueba.texto }}
+    <span class="muted">(prueba, {{ hhmm(prueba.ts) }})</span></p>{% endif %}
   {% if ultima %}<h2>Última verificación, {{ hhmm(ultima.ts) }}</h2>
   <div class="scroll"><table>
     <tr><th>Granja</th><th>Estado</th><th class="num">Días hasta vacío</th><th class="num">Entrega en</th><th>Detalle</th><th>Recordatorio</th></tr>
@@ -458,6 +504,9 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
     <p class="legend"><span>{{ '%.1f'|format(g.kg_dia)|replace('.', ',') }} kg/día</span>
       <span>{% if g.dias is defined %}vacío en {{ '%.1f'|format(g.dias)|replace('.', ',') }} días{% else %}falta el nivel de algún silo{% endif %}</span>
       <span>entrega en {{ g.plazo }} {{ 'día' if g.plazo == 1 else 'días' }}</span></p>
+    {% if autorizado and g.elegible %}<form method="post" action="/silos/prueba" class="prueba">
+      <input type="hidden" name="granja" value="{{ g.granja }}"><button>Enviar alerta de prueba</button>
+      <span class="muted">Prueba para la demo: deja la granja con 1 día de pienso y avisa al reloj, aunque ya se avisara hoy.</span></form>{% endif %}
     <div class="scroll"><table>
       <tr><th>Silo</th><th class="num">Capacidad</th><th>Estimado hoy</th><th>Último nivel guardado</th><th>Nuevo nivel (kg)</th></tr>
       {% for s in g.silos %}<tr>

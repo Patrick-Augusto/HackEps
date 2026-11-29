@@ -21,6 +21,8 @@ Thumbs.db
 
 # OTA password for the watch firmware (repo is public)
 watch_chatbot/ota_secret.h
+# Token for POST /watch/preorden (BOOT confirms the pre-order); copy preorden_secret.h.example
+watch_chatbot/preorden_secret.h
 
 # Local virtualenv
 .venv/
