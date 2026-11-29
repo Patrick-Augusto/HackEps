@@ -112,7 +112,7 @@ def fecha_corta(ts):
     return datetime.fromtimestamp(ts).strftime("%d/%m %H:%M")
 
 
-def granjas(db=None, granja=None):
+def granjas(db=None, granja=None, hoy=None):
     """Snapshot de Brain en SQLite (colector) cruzado con clima y pedidos del reloj: un dict por granja.
 
     Lo usan el panel interno y el del granjero; la pagina no llama a Brain en cada visita."""
@@ -127,7 +127,7 @@ def granjas(db=None, granja=None):
         info = lote([{"Lote": l["lote"], "Cantidad": l["cantidad"], "Estado": bool(l["activo"]),
                       "FechaEntrada": l["fecha_entrada"]} for l in lots if l["granja"] == g],
                     [{"Etapa": p["etapa"], "Pienso": p["pienso"], "Prevista": p["prevista"], "Real": p["real"]}
-                     for p in p_rows])
+                     for p in p_rows], hoy)
         real = sum(p["real"] or 0 for p in p_rows)
         dias = clima(f["localidad"], db)
         caliente = calor(dias)

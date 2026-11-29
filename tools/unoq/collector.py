@@ -1,17 +1,20 @@
 """Copies Brain data into SQLite every few minutes, so the dashboard can cross it with /agent turns.
 
-Read-only against Brain (GET helpers from app.py only). Current-state tables are
-replaced each run; program_history keeps every snapshot of Prevista/Real.
+Reads Brain with the GET helpers from app.py; the only write is prevision.verificar after a good snapshot,
+which may create one reminder per farm per day (docs/SDD_PREVISION.md §7), never a pedido. Current-state
+tables are replaced each run; program_history keeps every snapshot of Prevista/Real. PREVISION_OFF=1 stops alerts.
 Usage: .venv/bin/python tools/unoq/collector.py [--once]   (DB: $HACKEPS_DB, period: $COLLECT_EVERY_S)
 """
 import os
 import sqlite3
 import sys
 import time
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import app  # noqa: E402
 import insights  # noqa: E402
+import prevision  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 EVERY_S = int(os.environ.get("COLLECT_EVERY_S", "1800"))
@@ -125,6 +128,12 @@ def run_once():
             store(con, start, *data)
             con.execute("INSERT INTO collector_runs VALUES (?,?,?,NULL)", (start, 1, time.time() - start))
         print("snapshot ok: %d farms, %d reminders" % (len(data[0]), len(data[3])), flush=True)
+        try:  # own try: an alert failure never turns the good snapshot into ok=0
+            api = {"create_reminder": app.create_reminder, "list_reminders": app.list_reminders}
+            for r in prevision.verificar(datetime.now(), api, DB, quiet=lambda: wait_for_quiet(con)):
+                print("prevision %(granja)s: %(estado)s %(motivo)s" % r, flush=True)
+        except Exception as error:
+            print("prevision failed: %r" % error, flush=True)
     except Exception as error:
         with con:
             con.execute("INSERT INTO collector_runs VALUES (?,?,?,?)", (start, 0, time.time() - start, repr(error)[:300]))

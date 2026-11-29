@@ -153,7 +153,7 @@ ceil(111,1 × 7 / 100) × 100 = 800 → sobe a **5000 kg** de CC-21; a etapa 2 a
 
 ## 7. Alerta e pré-ordem (job)
 
-`prevision.verificar(ahora, brain_api, db) -> [resultado por granja]`, chamado:
+`prevision.verificar(ahora, brain_api, db, quiet=None) -> [resultado por granja]`, chamado:
 - no fim de cada `collector.run_once()` (já dentro da janela de silêncio do Brain);
 - pelo botão "Verificar ahora" (POST `/silos/verificar` no painel, rede local).
 
@@ -335,6 +335,7 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 | 29/11 | — | Documento criado | Pedido do time: previsão para a granja nunca ficar sem pienso |
 | 29/11 | §3,5–11 | Revisão adversarial (ecc:architect): I9 (pedido a caminho), reserva do alerta antes do Brain, `PreordenId` do `prev`, bools do SQLite, entregas de `turns` com dedupe, `scheduled_at`/120 chars/janela 08–21, timeouts, ordem da oferta, `DASH_TOKEN`, grafo (P6←P2, P5b←P5a) | 3 críticos + 7 importantes encontrados antes de executar |
 | 29/11 | P2 (§6) | `preorden` recebe `brain_api` (o snapshot) em vez de `info_validacion` e calcula o `info` ela mesma; `preorden_motivo` devolve o motivo do `None`; espaço livre = capacidade − estoque projetado até a entrega (consumo rateado) | Um só lugar chama `validate_pedido` (info + validação final) e o contrato `| None` fica intacto |
+| 29/11 | P3 (§7) | `verificar` ganha `quiet=None` (o coletor passa `wait_for_quiet`; "Verificar ahora" não); resultado `{granja, nombre, estado, motivo, dias_hasta_vacio, plazo, preorden_id, reminder_id}` com estado `ok/alerta/en camino/sin datos/no elegible/error`; `insights.granjas(hoy=)` para `kg_dia` no dia de `ahora`; texto "en N día(s)" com N = piso dos dias (mín. 1) | Janela de silêncio injetável e testável; o P5b mostra o resultado |
 
 ## 13. Riscos
 

@@ -1,15 +1,19 @@
-"""Prevision de pienso (docs/SDD_PREVISION.md §10). P0: I/O de pre-ordenes; P1: motor de estoque; P2: pre-orden; P3 espera."""
+"""Prevision de pienso (docs/SDD_PREVISION.md §10). P0: I/O de pre-ordenes; P1: motor de estoque; P2: pre-orden; P3: job de alerta."""
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime
+from unittest import mock
+
+import requests
 
 import insights
 import prevision
-from tests.fakes import fake_pp_api, load_snapshot
+from tests.fakes import FakeHTTPError, fake_pp_api, load_snapshot
 from PedidoPienso.pp_rules import validate_pedido
+from tools.unoq import collector
 from tools.unoq.collector import SCHEMA, store
 
 LINEAS = [{"Silo": "1", "Pienso": "CC-21", "Kilos": "5000"}]
@@ -255,24 +259,152 @@ class PreordenTest(unittest.TestCase):
         self.assertEqual(validate_pedido(pedido, crudo, DOMINGO)["problem"]["code"], "NO_ACTIVE_LOT")
 
 
-class PrevisionPendienteTest(unittest.TestCase):
+DIEZ = datetime(2026, 11, 29, 10, 0)  # domingo antes de las 13:00: entrega el lunes, plazo 1
 
-    @unittest.skip("P3")
+
+class FakeReminders:
+    """create_reminder/list_reminders de app.py. modo: None ok, "error" HTTP 500, "timeout" (se crea igual
+    si crea_en_timeout: la respuesta se perdio)."""
+    def __init__(self, modo=None, crea_en_timeout=False):
+        self.modo, self.crea_en_timeout, self.creados, self.quiet = modo, crea_en_timeout, [], 0
+
+    def api(self):
+        return {"create_reminder": self.create_reminder, "list_reminders": self.list_reminders}
+
+    def create_reminder(self, text, scheduled_at, tone="tono1", metadata=None):
+        if self.modo == "error":
+            raise FakeHTTPError(500)
+        r = {"reminder_id": "r%d" % (len(self.creados) + 1), "text": text, "scheduled_at": scheduled_at,
+             "tone": tone, "metadata": metadata}
+        if self.modo == "timeout":
+            if self.crea_en_timeout:
+                self.creados.append(r)
+            raise requests.Timeout()
+        self.creados.append(r)
+        return {"reminder": r}
+
+    def list_reminders(self, include_closed=False, limit=10):
+        return {"count": len(self.creados), "reminders": self.creados}
+
+
+class VerificarTest(unittest.TestCase):
+    def setUp(self):
+        self.db = snapshot_db()
+        self.nivel((100, 50, 50))  # 200 kg en total -> 1,8 dias <= plazo 1 + 1 (§6)
+
+    def nivel(self, kgs, ts=None):
+        with sqlite3.connect(self.db) as con:
+            con.executemany("INSERT INTO silo_nivel VALUES (?,?,?,?,'manual')",
+                            [(ts or DIEZ.timestamp(), "0001", s, kg) for s, kg in zip("123", kgs)])
+        con.close()
+
+    def q(self, sql):
+        with sqlite3.connect(self.db) as con:
+            rows = con.execute(sql).fetchall()
+        con.close()
+        return rows
+
+    def r0001(self, res):
+        return next(r for r in res if r["granja"] == "0001")
+
     def test_verificar_idempotente(self):
-        """dos llamadas el mismo dia -> 1 recordatorio (I7); Brain falla -> reserva borrada, misma pre-orden; timeout"""
+        brain = FakeReminders()
+        r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db, quiet=lambda: setattr(brain, "quiet", 1)))
+        self.assertEqual((r["estado"], r["reminder_id"], r["dias_hasta_vacio"], r["plazo"]), ("alerta", "r1", 1.8, 1))
+        self.assertEqual(brain.quiet, 1)  # ventana de silencio justo antes de Brain
+        (c,) = brain.creados
+        self.assertEqual((c["scheduled_at"], c["tone"], c["metadata"]),
+                         ("2026-11-29 10:02", "tono2", {"tipo": "prevision", "preorden": r["preorden_id"]}))
+        self.assertEqual(c["text"], "Los Almendros: te quedarás sin pienso en 1 día. Abre «Pedido de pienso», "
+                                    "ya está preparado.")
+        self.assertLessEqual(len(c["text"]), 120)
+        self.assertLessEqual(len(prevision._texto("X" * 300, 3)), 120)
+        pre = prevision.preorden_pendiente(self.db)
+        self.assertEqual((pre["id"], pre["lineas"], pre["kilos"]),
+                         (r["preorden_id"], [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}],
+                          5000))
+        r = self.r0001(prevision.verificar(DIEZ.replace(hour=15), brain.api(), self.db))
+        self.assertEqual((r["estado"], r["motivo"]), ("alerta", "ya avisada hoy"))
+        self.assertEqual(len(brain.creados), 1)  # I7
+        self.assertEqual(self.q("SELECT dia, granja, reminder_id FROM alerta"), [("2026-11-29", "0001", "r1")])
+        self.assertEqual(self.q("SELECT reminder_id FROM preorden"), [("r1",)])
 
-    @unittest.skip("P3")
+    def test_brain_falla_y_timeout(self):
+        brain = FakeReminders("error")
+        r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
+        self.assertEqual(r["estado"], "error")
+        self.assertEqual(self.q("SELECT * FROM alerta"), [])  # reserva borrada
+        pid = r["preorden_id"]
+        brain.modo = "timeout"  # sin recordatorio en la lista: tampoco se creo -> reserva borrada
+        r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
+        self.assertEqual((r["estado"], r["preorden_id"]), ("error", pid))  # misma pre-orden pendiente
+        self.assertEqual(self.q("SELECT * FROM alerta"), [])
+        brain.crea_en_timeout = True  # timeout pero Brain si lo creo -> se encuentra por metadata.preorden
+        r = self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))
+        self.assertEqual((r["estado"], r["reminder_id"], r["preorden_id"]), ("alerta", "r1", pid))
+        brain.modo = None
+        prevision.verificar(DIEZ, brain.api(), self.db)
+        self.assertEqual(len(brain.creados), 1)  # no se reenvia
+        self.assertEqual(self.q("SELECT id, estado FROM preorden"), [(pid, "pendiente")])
+        self.assertEqual(self.q("SELECT reminder_id, preorden_id FROM alerta"), [("r1", pid)])
+
+    def test_preorden_caducada(self):
+        with sqlite3.connect(self.db) as con:  # pendiente vieja que ya no valida (silo inexistente)
+            con.execute("INSERT INTO preorden (ts, granja, lineas, kilos, estado) VALUES (1, '0001', ?, 5000, "
+                        "'pendiente')", (json.dumps([{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000",
+                                                                                          "Silo": "9"}]}]),))
+        con.close()
+        r = self.r0001(prevision.verificar(DIEZ, FakeReminders().api(), self.db))
+        self.assertEqual(self.q("SELECT id, estado FROM preorden ORDER BY id"),
+                         [(1, "caducada"), (r["preorden_id"], "pendiente")])
+
     def test_em_transito(self):
-        """pedido del reloj o pre-orden aceptada con entrega futura -> verificar no alerta (I9).
-        La parte de datos (entregas_reloj, dedupe, en_camino) ya esta en MotorTest."""
+        with sqlite3.connect(self.db) as con:  # pre-orden aceptada con entrega manana
+            con.execute("INSERT INTO preorden (ts, granja, lineas, kilos, fecha_entrega, estado) "
+                        "VALUES (1, '0001', '[]', 5000, '20261130', 'aceptada')")
+        con.close()
+        brain = FakeReminders()
+        self.assertEqual(self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))["estado"], "en camino")
+        self.q("UPDATE preorden SET fecha_entrega = '20261128'")  # ya entregada: no cuenta
+        estado = json.dumps({"ModelParms": {"Creados": [{"pedido_id": 58, "kilos_totales": 5000}], "Pedido": [
+            {"Granja": "0001", "FechaPedido": "20261130",
+             "Lineas": [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}]}]}})
+        with sqlite3.connect(self.db) as con:  # pedido del reloj, anunciado dos veces (dedupe por pedido_id)
+            con.execute("CREATE TABLE turns (ts REAL, reply TEXT, state_json TEXT)")
+            con.executemany("INSERT INTO turns VALUES (?,?,?)", [(1, "Pedido 58 creado", estado),
+                                                                 (2, "Pedido 58 creado", estado)])
+        con.close()
+        self.assertEqual(self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))["estado"], "en camino")
+        self.assertEqual(brain.creados, [])
 
-    @unittest.skip("P3")
     def test_janela(self):
-        """00:30 -> no alerta; 10:00 -> alerta"""
+        brain = FakeReminders()
+        r = self.r0001(prevision.verificar(DOMINGO, brain.api(), self.db))  # 00:30
+        self.assertEqual((r["estado"], r["motivo"]), ("alerta", "fuera de horario"))
+        self.assertEqual((brain.creados, self.q("SELECT * FROM alerta")), ([], []))
+        self.assertEqual(self.r0001(prevision.verificar(DIEZ, brain.api(), self.db))["reminder_id"], "r1")
 
-    @unittest.skip("P3")
+    def test_estados_y_off(self):
+        res = {r["granja"]: r["estado"] for r in prevision.verificar(DIEZ, FakeReminders().api(), self.db)}
+        self.assertEqual((res["0002"], res["0003"], res["0004"]), ("no elegible",) * 3)
+        self.nivel((3000, 2000, 1000), DIEZ.timestamp() + 1)  # 6000 kg: 54 dias
+        self.assertEqual(self.r0001(prevision.verificar(DIEZ, FakeReminders().api(), self.db))["estado"], "ok")
+        with mock.patch.dict(os.environ, {"PREVISION_OFF": "1"}):
+            self.assertEqual(prevision.verificar(DIEZ, FakeReminders().api(), self.db), [])
+
     def test_coletor_resiliente(self):
-        """excepcion en verificar -> collector_runs ok=1 se mantiene"""
+        d = load_snapshot()
+        data = (d["farms"], {g: (d["lots"][g], d["silos"][g], d["program"][g]["rows"]) for g in d["lots"]},
+                d["piensos"], [])
+        db = os.path.join(tempfile.mkdtemp(), "c.db")
+        with mock.patch.object(collector, "DB", db), mock.patch.object(collector, "snapshot", return_value=data), \
+                mock.patch.object(collector, "store_weather"), \
+                mock.patch.object(prevision, "verificar", side_effect=RuntimeError("boom")) as verificar:
+            collector.run_once()
+        verificar.assert_called_once()
+        with sqlite3.connect(db) as con:
+            self.assertEqual(con.execute("SELECT ok, error FROM collector_runs").fetchall(), [(1, None)])
+        con.close()
 
 
 if __name__ == "__main__":

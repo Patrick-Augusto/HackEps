@@ -1,15 +1,18 @@
 """Prevision de pienso: estima lo que queda en los silos y prepara una pre-orden antes de que se vacien.
 
 Contrato en docs/SDD_PREVISION.md §5-§8. Funciones puras (datos ya cargados, testables sin red ni SQLite)
-mas I/O fino sobre el SQLite del UNO Q. P0 congela las firmas; P1-P3 las implementan.
+mas I/O fino sobre el SQLite del UNO Q. verificar (P3) es el unico que llama a Brain: solo crea recordatorios.
 Nunca crea pedidos en Brain: solo el agente PedidoPienso, tras el "si" del granjero (I6).
 """
 import json
 import math
+import os
 import sqlite3
 from datetime import datetime, timedelta
 
-from insights import _rows, pedidos_reloj
+import requests
+
+from insights import _rows, granjas, pedidos_reloj
 from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, fecha_entrega, fmt_kg, validate_pedido
 
 ESTADOS = ("pendiente", "aceptada", "descartada", "caducada")
@@ -182,12 +185,122 @@ def preorden_motivo(granja, estoque, kg_dia, brain_api, ahora=None):
     return {"lineas": v["pedido"]["Lineas"], "kilos": kilos}, None
 
 
-def verificar(ahora, brain_api, db):
+HORARIO = (8, 21)  # D3/§7: solo se avisa al reloj de 08:00 a 21:00 (hora local de Madrid, naive como pp_rules)
+TEXTO_MAX = 120  # Recordatorios/ReminderAgent.MAX_TEXT_LENGTH: lo que cabe en la pantalla
+
+
+def _texto(nombre, dias):
+    n = max(1, math.floor(dias))
+    resto = ": te quedarás sin pienso en %d %s. Abre «Pedido de pienso», ya está preparado." % (
+        n, "día" if n == 1 else "días")
+    return (nombre or "")[:TEXTO_MAX - len(resto)] + resto
+
+
+def _sql(db, sql, args=()):
+    """Escritura corta: una transaccion por sentencia, nunca abierta durante una llamada a Brain."""
+    with sqlite3.connect(db, timeout=5) as con:
+        cur = con.execute(sql, args)
+    con.close()
+    return cur
+
+
+def verificar(ahora, brain_api, db, quiet=None):
     """Job de alerta (§7): por granja elegible con nivel, calcula estoque/dias/plazo; fuera de 08-21 (Madrid),
     con pedido en camino (I9) o con fila en alerta(dia, granja) no alerta. Si debe_alertar: pre-orden
     (reusa la pendiente si aun valida), reserva alerta (I7), create_reminder; error claro -> borra la reserva.
-    Devuelve [resultado por granja]. Nunca crea pedidos."""
-    raise NotImplementedError("P3")
+    brain_api: {"create_reminder", "list_reminders"} (app.py); quiet(): espera la ventana de silencio antes
+    de Brain (el colector; "Verificar ahora" no la pasa). PREVISION_OFF=1 lo apaga.
+    Devuelve [{"granja", "nombre", "estado", "motivo", "dias_hasta_vacio", "plazo", "preorden_id", "reminder_id"}].
+    Nunca crea pedidos."""
+    if os.environ.get("PREVISION_OFF") == "1":
+        return []
+    hoy, dia = ahora.strftime("%Y%m%d"), ahora.strftime("%Y-%m-%d")
+    snap, out = brain_snapshot(db), []
+    for g in granjas(db, hoy=ahora.date()):
+        r = {"granja": g["granja"], "nombre": g["nombre"], "estado": "ok", "motivo": None, "dias_hasta_vacio": None,
+             "plazo": None, "preorden_id": None, "reminder_id": None}
+        out.append(r)
+        kg_dia, puntos = consumo_diario(g), ultimos_puntos(g["granja"], db)
+        if not kg_dia:
+            r.update(estado="no elegible", motivo="sin consumo (madres, varios lotes o sin lote)")
+            continue
+        if not puntos or any(p["ts"] is None for p in puntos):
+            r["estado"] = "sin datos"
+            continue
+        entregas = entregas_reloj(g["granja"], db)
+        estoque = estoque_hoy(puntos, entregas, kg_dia, ahora)
+        dias, plazo = dias_hasta_vacio(sum(estoque.values()), kg_dia), plazo_entrega(ahora)
+        r.update(dias_hasta_vacio=round(dias, 1), plazo=plazo)
+        if not debe_alertar(dias, plazo):
+            continue
+        r["estado"] = "alerta"
+        if not HORARIO[0] <= ahora.hour < HORARIO[1]:
+            r["motivo"] = "fuera de horario"
+            continue
+        if en_camino(entregas, ahora) or _rows("SELECT 1 FROM preorden WHERE granja = ? AND estado = 'aceptada' "
+                                               "AND fecha_entrega >= ?", (g["granja"], hoy), db):
+            r.update(estado="en camino", motivo="hay un pedido en camino")
+            continue
+        if _rows("SELECT 1 FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]), db):
+            r["motivo"] = "ya avisada hoy"
+            continue
+        pre, motivo = preorden_motivo(g["granja"], estoque, kg_dia, snap, ahora)
+        if pre is None:
+            r["motivo"] = motivo
+            continue
+        # reusa la pendiente si aun valida (el agente ya la puede estar ofreciendo); si no, caducada y una nueva
+        vieja = _rows("SELECT id, lineas FROM preorden WHERE granja = ? AND estado = 'pendiente' ORDER BY ts DESC "
+                      "LIMIT 1", (g["granja"],), db)
+        if vieja and validate_pedido([{"Granja": g["granja"], "Lineas": json.loads(vieja[0]["lineas"])}],
+                                     snap, ahora)["ok"]:
+            pid = vieja[0]["id"]
+            _sql(db, "UPDATE preorden SET dias_hasta_vacio = ?, fecha_entrega = ? WHERE id = ?",
+                 (dias, fecha_entrega(ahora), pid))
+        else:
+            _sql(db, "UPDATE preorden SET estado = 'caducada' WHERE granja = ? AND estado = 'pendiente'", (g["granja"],))
+            pid = _sql(db, "INSERT INTO preorden (ts, granja, lineas, kilos, dias_hasta_vacio, fecha_entrega, estado) "
+                           "VALUES (?,?,?,?,?,?,'pendiente')", (ahora.timestamp(), g["granja"], json.dumps(pre["lineas"]),
+                                                                pre["kilos"], dias, fecha_entrega(ahora))).lastrowid
+        r["preorden_id"] = pid
+        try:  # I7: la fila se reserva ANTES de Brain; si ya existe, otro proceso aviso
+            _sql(db, "INSERT INTO alerta (dia, granja, ts, preorden_id) VALUES (?,?,?,?)",
+                 (dia, g["granja"], ahora.timestamp(), pid))
+        except sqlite3.IntegrityError:
+            r["motivo"] = "ya avisada hoy"
+            continue
+        rid = _recordatorio(brain_api, quiet, _texto(g["nombre"], dias),
+                            (ahora + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M"), pid, r)
+        if rid is False:  # Brain fallo seguro: sin reserva, se reintenta en el proximo ciclo con la misma pre-orden
+            _sql(db, "DELETE FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]))
+            continue
+        r["reminder_id"] = rid
+        _sql(db, "UPDATE alerta SET reminder_id = ? WHERE dia = ? AND granja = ?", (rid, dia, g["granja"]))
+        _sql(db, "UPDATE preorden SET reminder_id = ? WHERE id = ?", (rid, pid))
+        r["motivo"] = "recordatorio enviado"
+    return out
+
+
+def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
+    """reminder_id (o None si Brain no lo devuelve) o False si seguro que no se creo.
+    Timeout: puede haberse creado; se busca en list_reminders por metadata.preorden antes de rendirse."""
+    if quiet:
+        quiet()
+    try:
+        res = brain_api["create_reminder"](texto, scheduled_at, "tono2",
+                                           metadata={"tipo": "prevision", "preorden": pid})
+        return ((res or {}).get("reminder") or {}).get("reminder_id")
+    except requests.Timeout:
+        try:
+            lista = brain_api["list_reminders"](include_closed=True, limit=200)["reminders"]
+        except Exception:
+            lista = []  # ponytail: sin lista no se sabe; se borra la reserva y como mucho sale un duplicado
+        hecho = next((x for x in lista if str((x.get("metadata") or {}).get("preorden")) == str(pid)), None)
+        if hecho:
+            return hecho.get("reminder_id")
+        r.update(estado="error", motivo="Brain no respondio a tiempo")
+    except Exception as error:
+        r.update(estado="error", motivo="Brain fallo: %r" % (error,))
+    return False
 
 
 def preorden_pendiente(db):
