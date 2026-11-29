@@ -74,22 +74,38 @@ def calor(dias):
 
 
 def pedidos_reloj(granja=None, db=None):
-    """Pedidos creados desde el reloj, del log de turnos (Brain no permite listarlos). Mas recientes primero."""
-    out = []
+    """Pedidos creados desde el reloj, del log de turnos (Brain no permite listarlos). Mas recientes primero.
+
+    Sin repetir pedido_id (el reintento "Creados: ..." y el anuncio final traen los mismos). "entregas": por
+    pedido creado (solo Pedido[:len(Creados)]), {"pedido_id", "granja", "fecha_entrega" YYYYMMDD, "silos": {silo: kg}}."""
+    out, vistos = [], set()
     for t in _rows("SELECT ts, reply, state_json FROM turns WHERE state_json LIKE '%\"Creados\"%' ORDER BY ts DESC", db=db):
         parms = (json.loads(t["state_json"] or "{}") or {}).get("ModelParms") or {}
-        creados = parms.get("Creados") or []
+        creados = [c for c in parms.get("Creados") or [] if str(c.get("pedido_id")) not in vistos]
         if not creados or not t["reply"] or "cread" not in t["reply"].lower():
             continue  # reintento tras fallo parcial: aun no anunciado
         pedido = parms.get("Pedido") or [{}]
+        nuevos = [(c, p) for c, p in zip(parms["Creados"], pedido) if c in creados]
         g = (pedido[0] or {}).get("Granja", "-")
         if granja and g != granja:
             continue
+        vistos.update(str(c.get("pedido_id")) for c in creados)
+        entregas = [{"pedido_id": c.get("pedido_id"), "granja": (p or {}).get("Granja", g),
+                     "fecha_entrega": str((p or {}).get("FechaPedido") or ""), "silos": _kg_por_silo(p)}
+                    for c, p in nuevos]
         out.append({"ts": t["ts"], "ids": ", ".join(str(c.get("pedido_id")) for c in creados),
                     "kilos": sum(float(c.get("kilos_totales") or 0) for c in creados), "granja": g,
                     "piensos": sorted({l.get("Pienso") for p in pedido for l in (p or {}).get("Lineas") or []} - {None}),
-                    "reply": t["reply"]})
+                    "reply": t["reply"], "entregas": entregas})
     return out
+
+
+def _kg_por_silo(pedido):
+    silos = {}
+    for l in (pedido or {}).get("Lineas") or []:
+        for parte in l.get("LineasPienso") or []:
+            silos[str(parte.get("Silo"))] = silos.get(str(parte.get("Silo")), 0.0) + float(parte.get("Kilos") or 0)
+    return silos
 
 
 def fecha_corta(ts):

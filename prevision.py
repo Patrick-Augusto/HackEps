@@ -6,42 +6,91 @@ Nunca crea pedidos en Brain: solo el agente PedidoPienso, tras el "si" del granj
 """
 import json
 import sqlite3
+from datetime import datetime, timedelta
 
-from insights import _rows
+from insights import _rows, pedidos_reloj
+from PedidoPienso.pp_rules import fecha_entrega
 
 ESTADOS = ("pendiente", "aceptada", "descartada", "caducada")
 
 
+def _dia(fecha):
+    return datetime.strptime(fecha, "%Y%m%d").date()
+
+
 def consumo_diario(granja):
-    """kg/dia de la granja: insights.lote(...)["kg_dia"]. None si madres, sin lote o varios lotes (D5)."""
-    raise NotImplementedError("P1")
+    """kg/dia de la granja (un dict de insights.granjas): info["kg_dia"] de insights.lote.
+    None si madres, sin lote o varios lotes (D5): lote() solo da kg_dia con un unico lote con consumo."""
+    return (granja.get("info") or {}).get("kg_dia")
 
 
 def estoque_hoy(puntos, entregas, kg_dia, ahora):
     """{silo: kg} hoy: ultimo punto manual + entregas con fecha_entrega posterior al punto y <= hoy
     - kg_dia * dias desde el punto * (capacidad_silo / capacidad_total). Nunca < 0.
-    Silo sin punto manual -> None (la granja queda "sin datos" y no alerta)."""
-    raise NotImplementedError("P1")
+    Silo sin punto manual -> None (la granja queda "sin datos" y no alerta).
+
+    puntos: [{"silo", "capacidad", "ts", "kg"}], un elemento por silo (ts/kg None sin punto; ver ultimos_puntos).
+    entregas: [{"fecha_entrega" YYYYMMDD, "silos": {silo: kg}}] (insights.pedidos_reloj "entregas").
+    ahora: hora local naive (como pp_rules); ts epoch se pasa a hora local."""
+    cap_total = sum(float(p["capacidad"] or 0) for p in puntos)
+    hoy = ahora.strftime("%Y%m%d")
+    out = {}
+    for p in puntos:
+        if p["ts"] is None:
+            out[p["silo"]] = None
+            continue
+        desde = datetime.fromtimestamp(p["ts"])
+        llega = sum(float(e["silos"].get(p["silo"]) or 0) for e in entregas
+                    if desde.strftime("%Y%m%d") < e["fecha_entrega"] <= hoy)
+        dias = max(0.0, (ahora - desde).total_seconds() / 86400)
+        cuota = float(p["capacidad"] or 0) / cap_total if cap_total else 0.0
+        out[p["silo"]] = max(0.0, float(p["kg"]) + llega - kg_dia * dias * cuota)
+    return out
 
 
 def plazo_entrega(ahora):
     """Dias hasta la entrega: pp_rules.fecha_entrega(ahora) - hoy."""
-    raise NotImplementedError("P1")
+    return (_dia(fecha_entrega(ahora)) - ahora.date()).days
 
 
 def dias_hasta_vacio(total_kg, kg_dia):
     """total_kg / kg_dia."""
-    raise NotImplementedError("P1")
+    return total_kg / kg_dia
 
 
 def debe_alertar(dias_vacio, plazo):
     """dias_vacio <= plazo + 1 dia de margen (D3)."""
-    raise NotImplementedError("P1")
+    return dias_vacio <= plazo + 1
 
 
 def serie_14d(total_kg, kg_dia, entregas_futuras, ahora):
-    """[{"fecha", "kg"}] de los proximos 14 dias, para el grafico del BI."""
-    raise NotImplementedError("P1")
+    """[{"fecha", "kg"}] de los proximos 14 dias (hoy incluido, fecha ISO), para el grafico del BI.
+    Cada dia: lo de ayer - kg_dia (nunca < 0) + lo que llega ese dia. Las entregas de hoy ya estan en total_kg."""
+    hoy, kg, out = ahora.date(), float(total_kg), []
+    for i in range(14):
+        dia = hoy + timedelta(days=i)
+        if i:
+            kg = max(0.0, kg - kg_dia) + sum(sum(e["silos"].values()) for e in entregas_futuras
+                                             if e["fecha_entrega"] == dia.strftime("%Y%m%d"))
+        out.append({"fecha": dia.isoformat(), "kg": round(kg, 1)})
+    return out
+
+
+def en_camino(entregas, ahora):
+    """I9 (parte del reloj): hay un pedido con fecha_entrega >= hoy. La pre-orden aceptada la mira P3."""
+    return any(e["fecha_entrega"] >= ahora.strftime("%Y%m%d") for e in entregas)
+
+
+def entregas_reloj(granja, db=None):
+    """Entregas de los pedidos del reloj de la granja (turns), sin repetir pedido_id."""
+    return [e for p in pedidos_reloj(granja, db) for e in p["entregas"] if e["granja"] == granja]
+
+
+def ultimos_puntos(granja, db=None):
+    """Por silo del snapshot: capacidad + ultimo punto manual del panel (ts/kg None si no hay)."""
+    return _rows("SELECT s.silo, s.capacidad, n.ts, n.kg FROM silos s LEFT JOIN silo_nivel n ON n.rowid = "
+                 "(SELECT rowid FROM silo_nivel WHERE granja = s.granja AND silo = s.silo AND origen = 'manual' "
+                 "ORDER BY ts DESC LIMIT 1) WHERE s.granja = ? ORDER BY s.silo", (granja,), db)
 
 
 def preorden(granja, estoque, kg_dia, info_validacion):
