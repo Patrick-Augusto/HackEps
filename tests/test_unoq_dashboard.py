@@ -340,6 +340,77 @@ class VerificarAhoraTest(unittest.TestCase):
         self.assertFalse(hasattr(dashboard, "motivo_no_elegible"))
 
 
+class AlertaPruebaTest(unittest.TestCase):
+    """§9 demo button: "Enviar alerta de prueba" overrides I7 and the 08-21 window for one farm, never I9."""
+    setUp = VerificarAhoraTest.setUp
+
+    def press(self, granja="0001", **extra):
+        return self.client.post("/silos/prueba", data=dict({"token": "s3cret", "granja": granja}, **extra))
+
+    def page(self):
+        self.client.post("/silos/login", data={"token": "s3cret"})
+        return self.client.get("/?tab=silos").get_data(as_text=True)
+
+    def test_press_writes_one_day_of_feed_and_sends_the_boot_reminder(self):
+        import prevision
+        self.assertIn('action="/silos/prueba"', self.page())
+        r = self.press()
+        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos"))
+        (c,) = self.brain.creados
+        self.assertIn(prevision.MARCA_BOOT, c["text"])
+        self.assertEqual(c["metadata"]["tipo"], "prevision")
+        g = next(f for f in insights_granjas(self.db) if f["granja"] == "0001")
+        puntos = prevision.ultimos_puntos("0001", self.db)
+        self.assertTrue(all(p["ts"] == self.ahora.timestamp() and p["kg"] <= p["capacidad"] for p in puntos))
+        self.assertAlmostEqual(sum(p["kg"] for p in puntos), g["info"]["kg_dia"])
+        pend = dashboard.rows("SELECT id FROM preorden WHERE granja = '0001' AND estado = 'pendiente'")
+        self.assertEqual(len(pend), 1)
+        page = self.page()
+        self.assertIn("Alerta enviada a", page)
+        self.assertIn("CC-21", page)
+        self.assertIn("Mira el reloj.", page)
+        # second press the same day: a second reminder (I7 override), same pending pre-order
+        self.press()
+        self.assertEqual(len(self.brain.creados), 2)
+        self.assertEqual(self.brain.creados[1]["metadata"]["preorden"], pend[0]["id"])
+        self.assertEqual(dashboard.rows("SELECT id FROM preorden WHERE granja = '0001' AND estado = 'pendiente'"), pend)
+
+    def test_order_in_transit_blocks_and_shows_why(self):
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO preorden (ts, granja, lineas, kilos, fecha_entrega, estado) "
+                        "VALUES (1, '0001', '[]', 5000, '20261130', 'aceptada')")
+        con.close()
+        self.assertEqual(self.press().status_code, 303)
+        self.assertEqual(self.brain.creados, [])
+        page = self.page()
+        self.assertIn("Alerta no enviada a", page)
+        self.assertIn("hay un pedido en camino", page)
+
+    def test_outside_the_window_still_sends(self):
+        from datetime import datetime
+        with mock.patch.object(dashboard, "now", lambda: datetime(2026, 11, 29, 22, 30)):
+            self.press()
+        self.assertEqual(len(self.brain.creados), 1)
+
+    def test_lan_peer_without_token_is_403_and_bad_farm_is_400_without_echo(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "0.0.0.0"}):
+            os.environ.pop("HACKEPS_DASH_TOKEN", None)
+            r = dashboard.dash.test_client().post("/silos/prueba", data={"granja": "0001"},
+                                                  environ_base={"REMOTE_ADDR": "10.86.210.50"})
+        self.assertEqual(r.status_code, 403)
+        os.environ["HACKEPS_DASH_TOKEN"] = "s3cret"
+        self.assertEqual(self.press(token="nope").status_code, 403)
+        r = self.press(granja="<script>9999")
+        self.assertEqual(r.status_code, 400)
+        self.assertNotIn("<script>", r.get_data(as_text=True))
+        self.assertEqual(self.brain.creados, [])
+
+
+def insights_granjas(db):
+    import insights
+    return insights.granjas(db)
+
+
 class GranjeroNullWeatherTest(unittest.TestCase):
     def test_null_tmax_does_not_break_the_bi(self):
         from tools.unoq import granjero
