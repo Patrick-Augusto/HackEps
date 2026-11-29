@@ -59,5 +59,29 @@ class TokenGateTest(unittest.TestCase):
                 "/", headers={"Authorization": "Bearer nope"}).status_code, 401)
 
 
+class LoginUsabilityTest(unittest.TestCase):
+    """Real report: the token copied from `adb shell cat` came with a trailing space/\\r and the login said a bare
+    "Forbidden". Surrounding whitespace is ignored and a wrong token shows the form again with a clear message."""
+
+    def test_whitespace_around_the_token_is_ignored(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": "s3cret"}):
+            for typed in ("s3cret ", " s3cret", "s3cret\r", "s3cret\r\n", "\ts3cret  "):
+                r = dashboard.dash.test_client().post("/silos/login", data={"token": typed, "tab": "silos"})
+                self.assertEqual(r.status_code, 303, repr(typed))
+                self.assertIn("dash_token=s3cret;", r.headers["Set-Cookie"])
+
+    def test_wrong_token_shows_the_form_with_a_message_and_no_echo(self):
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_TOKEN": "s3cret"}):
+            r = dashboard.dash.test_client().post("/silos/login", data={"token": "<b>typed-wrong</b>", "tab": "silos"})
+            body = r.get_data(as_text=True)
+            self.assertEqual(r.status_code, 403)
+            self.assertIn("Token incorrecto", body)
+            self.assertIn('action="/silos/login"', body)
+            self.assertNotIn("typed-wrong", body)
+            self.assertNotIn("s3cret", body)
+            self.assertNotIn("Set-Cookie", r.headers)
+            self.assertNotIn("Token incorrecto", dashboard.dash.test_client().get("/").get_data(as_text=True))
+
+
 if __name__ == "__main__":
     unittest.main()

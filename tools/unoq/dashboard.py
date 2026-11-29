@@ -42,8 +42,9 @@ log = logging.getLogger(__name__)
 
 def token_ok(value):
     """Fail closed: without HACKEPS_DASH_TOKEN in the environment no token is valid."""
-    expected = os.environ.get("HACKEPS_DASH_TOKEN", "")
-    return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
+    expected = os.environ.get("HACKEPS_DASH_TOKEN", "").strip()
+    # Pasted from a terminal it often brings a space or adb's \r: the token is hex, so trimming loses nothing.
+    return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").strip().encode())
 
 
 def autorizado():
@@ -241,11 +242,14 @@ def index():
 def silos_login():
     """The panel login: HACKEPS_DASH_TOKEN once, in a POST body; afterwards the HttpOnly cookie.
     Wrong or unset token: 403, no cookie."""
-    if not mismo_origen() or not token_ok(request.form.get("token")):
-        abort(403)
     tab = request.form.get("tab")  # only a known tab name: never an open redirect
+    if not mismo_origen():
+        abort(403)
+    if not token_ok(request.form.get("token")):
+        # The login form again with a plain message (never the typed value): a bare "Forbidden" page left people stuck.
+        return render_template_string(PAGE, tab="login", next_tab=tab if tab in TABS else "silos", login_error=True), 403
     resp = redirect("/?tab=" + (tab if tab in TABS else "silos"), 303)
-    resp.set_cookie("dash_token", os.environ["HACKEPS_DASH_TOKEN"], httponly=True, samesite="Strict", path="/")
+    resp.set_cookie("dash_token", os.environ["HACKEPS_DASH_TOKEN"].strip(), httponly=True, samesite="Strict", path="/")
     return resp
 
 
@@ -347,7 +351,8 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
   <form method="post" action="/silos/login" class="verificar">
     <input type="hidden" name="tab" value="{{ next_tab }}">
     <input type="password" name="token" required autocomplete="current-password" aria-label="Token del panel"><button>Entrar</button>
-    <span class="muted">Panel protegido: entra con el token del panel (HACKEPS_DASH_TOKEN).</span></form>
+    <span class="muted">Panel protegido: entra con el token del panel (HACKEPS_DASH_TOKEN).</span>
+    {% if login_error %}<p class="bad" role="alert">Token incorrecto. Cópialo de nuevo y vuelve a intentarlo.</p>{% endif %}</form>
 {% else %}
 <div class="tiles" aria-label="Últimas 24 horas">
   <div class="tile"><b>{{ kpi.turns or 0 }}</b><span>turnos en 24 h</span></div>
