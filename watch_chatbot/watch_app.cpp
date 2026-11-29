@@ -27,7 +27,7 @@ const char *const SPAIN_TZ = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 const char *const REMINDER_PENDING_PATH = "/watch/reminders/pending";
 const char *const REMINDER_SHOWN_PATH = "/watch/reminders/shown";
 const char *const REMINDER_DISMISS_PATH = "/watch/reminders/dismiss";
-const uint32_t REMINDER_POLL_INTERVAL_MS = 15000;
+const uint32_t REMINDER_POLL_INTERVAL_MS = 30000;
 
 const int RECORD_BUTTON_PIN = 0;
 const uint32_t BUTTON_DEBOUNCE_MS = 40;
@@ -68,7 +68,7 @@ const int CHAT_HISTORY_MAX = 20;
 const int CHAT_TEXT_SIZE = 3;
 const int CHAT_LINE_HEIGHT = 42;
 const int CHAT_BUBBLE_MAX_CHARS = 16;
-const int CHAT_SPLIT_MAX_LINES = 28;
+const int CHAT_SPLIT_MAX_LINES = 60;
 const int CHAT_AREA_TOP = 70;
 const int CHAT_AREA_BOTTOM_MARGIN = 104;
 const int CHAT_SCROLL_STEP_PX = CHAT_LINE_HEIGHT * 3;

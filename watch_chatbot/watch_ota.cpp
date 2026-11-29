@@ -18,7 +18,9 @@
 #include <esp_ota_ops.h>
 
 static bool otaStarted = false;
+#ifdef OTA_PASSWORD
 static int otaLastShownPercent = -1;
+#endif
 
 // ponytail: no custom rollback. A "pending until Wi-Fi" image bricked the watch
 // (2026-11-28): it rebooted before confirming, the bootloader aborted slot 0 and
@@ -72,6 +74,9 @@ void otaLoop() {
     otaBegin();
   }
 #ifdef OTA_PASSWORD
+  if (WiFi.getSleep()) {
+    WiFi.setSleep(false);  // modem sleep delays mDNS / the upload invitation; network code re-enables it
+  }
   ArduinoOTA.handle();
 #endif
 }
