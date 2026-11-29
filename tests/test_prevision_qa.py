@@ -105,7 +105,7 @@ class GranjaNombradaTest(unittest.TestCase):
 class DiasTest(unittest.TestCase):
     def test_reminder_and_agent_say_the_same_days(self):
         self.assertEqual([dias_txt(d) for d in (0.2, 1.8, 2.0, 2.9)], ["1 día", "1 día", "2 días", "2 días"])
-        self.assertIn("en 1 día.", prevision._texto("Los Almendros", 1.8))
+        self.assertIn("en 1 día.", prevision._texto("Los Almendros", 1.8, []))
         out, _ = turn("quiero hacer un pedido", llm("PP_WAITING_REQUEST"), api=fake_pp_api(preorden=PREORDEN))
         self.assertIn("sin pienso en 1 día.", out["reply"])  # dias_hasta_vacio 1,8
 

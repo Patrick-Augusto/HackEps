@@ -2,7 +2,8 @@
 
 Contrato en docs/SDD_PREVISION.md §5-§8. Funciones puras (datos ya cargados, testables sin red ni SQLite)
 mas I/O fino sobre el SQLite del UNO Q. verificar (P3) es el unico que llama a Brain: solo crea recordatorios.
-Nunca crea pedidos en Brain: solo el agente PedidoPienso, tras el "si" del granjero (I6).
+Nunca crea pedidos en Brain: solo el agente PedidoPienso o /watch/preorden (tools/unoq/serve.py, dos BOOT
+en la alarma), tras el "si" del granjero (I6).
 """
 import json
 import logging
@@ -217,9 +218,19 @@ HORARIO = (8, 21)  # D3/§7: solo se avisa al reloj de 08:00 a 21:00 (hora local
 TEXTO_MAX = 120  # Recordatorios/ReminderAgent.MAX_TEXT_LENGTH: lo que cabe en la pantalla
 
 
-def _texto(nombre, dias):
-    resto = ": te quedarás sin pienso en %s. Abre «Pedido de pienso», ya está preparado." % dias_txt(dias)
-    return (nombre or "")[:TEXTO_MAX - len(resto)] + resto
+MARCA_BOOT = "BOOT confirma"  # el reloj reconoce la alarma de pre-orden por esta marca (watch_network.cpp)
+
+
+def _texto(nombre, dias, lineas):
+    """'El Encinar: sin pienso en 1 día. Pedido: 5000 kg CC-21 silo 5. BOOT confirma, PWR rechaza.' (<= 120).
+    Varios silos de un pienso: 'silos 2+3'. Solo se recorta el nombre: el resumen es lo que el granjero confirma."""
+    partes = []
+    for l in lineas:
+        silos = [str(lp["Silo"]) for lp in l.get("LineasPienso") or []]
+        kg = sum(float(lp["Kilos"]) for lp in l.get("LineasPienso") or [])
+        partes.append("%s kg %s silo%s %s" % (fmt_kg(kg), l["Pienso"], "s" if len(silos) > 1 else "", "+".join(silos)))
+    resto = ": sin pienso en %s. Pedido: %s. %s, PWR rechaza." % (dias_txt(dias), ", ".join(partes), MARCA_BOOT)
+    return (nombre or "")[:max(0, TEXTO_MAX - len(resto))] + resto
 
 
 def _sql(db, sql, args=()):
@@ -286,9 +297,10 @@ def verificar(ahora, brain_api, db, quiet=None):
             # reusa la pendiente si aun valida (el agente ya la puede estar ofreciendo); si no, caducada y una nueva
             vieja = _rows("SELECT id, lineas FROM preorden WHERE granja = ? AND estado = 'pendiente' ORDER BY ts DESC "
                           "LIMIT 1", (g["granja"],), db)
+            lineas = pre["lineas"]
             if vieja and validate_pedido([{"Granja": g["granja"], "Lineas": json.loads(vieja[0]["lineas"])}],
                                          snap, ahora)["ok"]:
-                pid = vieja[0]["id"]
+                pid, lineas = vieja[0]["id"], json.loads(vieja[0]["lineas"])
                 _sql(db, "UPDATE preorden SET dias_hasta_vacio = ?, fecha_entrega = ? WHERE id = ?",
                      (dias, fecha_entrega(ahora), pid))
             else:
@@ -298,7 +310,7 @@ def verificar(ahora, brain_api, db, quiet=None):
                                                                     pre["kilos"], dias, fecha_entrega(ahora))).lastrowid
             r["preorden_id"] = pid
             _sql(db, "UPDATE alerta SET preorden_id = ? WHERE dia = ? AND granja = ?", (pid, dia, g["granja"]))
-            rid = _recordatorio(brain_api, quiet, _texto(g["nombre"], dias),
+            rid = _recordatorio(brain_api, quiet, _texto(g["nombre"], dias, lineas),
                                 (ahora + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M"), pid, r)
             if rid is False:  # Brain fallo seguro: sin reserva, se reintenta en el proximo ciclo con la misma pre-orden
                 _sql(db, "DELETE FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]))

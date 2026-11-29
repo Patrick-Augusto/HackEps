@@ -300,6 +300,17 @@ class FakeReminders:
         return {"count": len(self.creados), "reminders": self.creados}
 
 
+class TextoTest(unittest.TestCase):
+    def test_formato_y_limite(self):
+        dos = [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "3000", "Silo": "2"}, {"Kilos": "2500", "Silo": "3"}]}]
+        self.assertEqual(prevision._texto("El Encinar", 1.8, dos),
+                         "El Encinar: sin pienso en 1 día. Pedido: 5500 kg CC-21 silos 2+3. BOOT confirma, PWR rechaza.")
+        largo = prevision._texto("X" * 300, 3, dos)
+        self.assertEqual(len(largo), 120)  # solo se recorta el nombre: el resumen y la marca quedan
+        self.assertTrue(largo.endswith("silos 2+3. BOOT confirma, PWR rechaza."))
+        self.assertIn(prevision.MARCA_BOOT, largo)
+
+
 class VerificarTest(unittest.TestCase):
     def setUp(self):
         self.db = snapshot_db()
@@ -328,10 +339,9 @@ class VerificarTest(unittest.TestCase):
         (c,) = brain.creados
         self.assertEqual((c["scheduled_at"], c["tone"], c["metadata"]),
                          ("2026-11-29 10:02", "tono2", {"tipo": "prevision", "preorden": r["preorden_id"]}))
-        self.assertEqual(c["text"], "Los Almendros: te quedarás sin pienso en 1 día. Abre «Pedido de pienso», "
-                                    "ya está preparado.")
+        self.assertEqual(c["text"], "Los Almendros: sin pienso en 1 día. Pedido: 5000 kg CC-21 silo 1. "
+                                    "BOOT confirma, PWR rechaza.")
         self.assertLessEqual(len(c["text"]), 120)
-        self.assertLessEqual(len(prevision._texto("X" * 300, 3)), 120)
         pre = prevision.preorden_pendiente(self.db)
         self.assertEqual((pre["id"], pre["lineas"], pre["kilos"]),
                          (r["preorden_id"], [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}],
