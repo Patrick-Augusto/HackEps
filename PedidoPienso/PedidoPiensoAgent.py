@@ -218,6 +218,7 @@ class PedidoPiensoAgent:
         parms = llm["ModelParms"]
         propuesto = parms.get("Estado") if parms.get("Estado") in self.VALID_STATES else None
         pedidos = self._normalize_pedidos(parms.get("Pedido"))
+        pedidos = self._sin_restos_de_otra_granja(pedidos, prev_pedidos, texto)
         # Nunca confiamos en ModelName/Validado del LLM: el estado lo decide el backend.
         self.chatGPTResponse = {
             "ModelName": self.AGENT_NAME,
@@ -581,6 +582,30 @@ class PedidoPiensoAgent:
         elif dias:
             filas.append("{}: máx {:.0f} °C.".format(localidad.capitalize(), max(d["tmax"] for d in dias)))
         self.set_message("\n".join(filas), voz)
+
+    def _sin_restos_de_otra_granja(self, pedidos, prev_pedidos, texto):
+        """Al cambiar de granja, el LLM copia del pedido anterior el lote y las líneas de la granja vieja
+        (caso real 29/11: "granja 1" heredó el lote 04 de la granja 6 y el agente se quedó preguntando
+        "El lote 04 no está activo"). Lo copiado se descarta; lo que el usuario dice en esta frase se queda."""
+        if not pedidos or not prev_pedidos:
+            return pedidos
+        antes = str(prev_pedidos[0].get("Granja") or "").strip()
+        ahora = str(pedidos[0].get("Granja") or "").strip()
+        if not antes or not ahora or ahora == antes:
+            return pedidos
+        try:
+            if self._resolve_farm(ahora) in (None, self._resolve_farm(antes)):
+                return pedidos  # misma granja dicha de otra forma, o aún sin resolver: no se toca
+        except Exception:
+            self._log_error("_sin_restos_de_otra_granja")
+            return pedidos
+        lineas_previas = [l for p in prev_pedidos for l in p.get("Lineas") or []]
+        for p in pedidos:
+            if p.get("LoteGranja") and "lote" not in texto:
+                p["LoteGranja"] = ""
+            if p.get("Lineas") == lineas_previas:
+                p["Lineas"] = []
+        return pedidos
 
     def _resolve_farm(self, texto):
         if not str(texto or "").strip():

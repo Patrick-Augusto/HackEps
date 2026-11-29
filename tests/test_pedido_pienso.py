@@ -728,5 +728,32 @@ class PreordenTest(unittest.TestCase):
         self.assertNotIn("preorden_pendiente", api)
 
 
+class CambioDeGranjaTest(unittest.TestCase):
+    """Conversación real (29/11 09:33-09:40): pedido de la granja 6 (lote 04, CM-30) abierto en confirmación;
+    después "Quiero pedir pienso para la granja 1" y el LLM copió el lote 04 y las líneas a la granja 1."""
+
+    def test_switching_farm_drops_the_old_farms_lot_and_lines(self):
+        capture, _ = turn("6000 al silo 2 de la granja 6", llm("PP_CAPTURE", pedido("0006", ("CM-30", [(6000, 2)]), lote="04")))
+        self.assertEqual(capture["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        copiado = pedido("1", ("CM-30", [(6000, 2)]), lote="04")  # lo que devolvió el LLM
+        out, api = turn("Quiero pedir pienso para la granja 1.", llm("PP_CAPTURE", copiado), prev=capture["agent_state"])
+        self.assertNotIn("lote 04", out["reply"])
+        self.assertNotIn("CM-30", out["reply"])
+        nuevo = out["agent_state"]["ModelParms"]["Pedido"][0]
+        self.assertEqual((nuevo["Granja"], nuevo["LoteGranja"]), ("0001", "03"))
+        self.assertEqual(api["created"], [])
+
+    def test_same_farm_said_differently_keeps_everything(self):
+        capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001", ("CC-21", [(5000, 1)]), lote="03")))
+        out, _ = turn("los almendros", llm("PP_CAPTURE", pedido("los almendros", ("CC-21", [(5000, 1)]), lote="03")),
+                      prev=capture["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+
+    def test_lot_said_in_the_same_sentence_is_kept(self):
+        capture, _ = turn("granja 2", llm("PP_CAPTURE", pedido("0002", lote="02")))
+        out, _ = turn("ahora la granja 1, lote 03", llm("PP_CAPTURE", pedido("1", lote="03")), prev=capture["agent_state"])
+        self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["LoteGranja"], "03")
+
+
 if __name__ == "__main__":
     unittest.main()
