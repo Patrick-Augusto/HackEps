@@ -5,11 +5,12 @@ mas I/O fino sobre el SQLite del UNO Q. P0 congela las firmas; P1-P3 las impleme
 Nunca crea pedidos en Brain: solo el agente PedidoPienso, tras el "si" del granjero (I6).
 """
 import json
+import math
 import sqlite3
 from datetime import datetime, timedelta
 
 from insights import _rows, pedidos_reloj
-from PedidoPienso.pp_rules import fecha_entrega
+from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, fecha_entrega, fmt_kg, validate_pedido
 
 ESTADOS = ("pendiente", "aceptada", "descartada", "caducada")
 
@@ -93,12 +94,92 @@ def ultimos_puntos(granja, db=None):
                  "ORDER BY ts DESC LIMIT 1) WHERE s.granja = ? ORDER BY s.silo", (granja,), db)
 
 
-def preorden(granja, estoque, kg_dia, info_validacion):
-    """{"lineas", "kilos"} o None. kg = ceil(kg_dia * 7 / 100) * 100, minimo 5000 (D4);
-    techo = min(espacio libre el dia de entrega, maximo de la etapa, 27000); techo < 5000 -> None.
-    Pienso y etapa de validate_pedido(...)["info"]; sugerencia con 2 lineas -> None.
-    Reparto: silo con mas espacio primero. Debe pasar pp_rules.validate_pedido; si no -> None."""
-    raise NotImplementedError("P2")
+def brain_snapshot(db=None):
+    """Brain API de solo lectura sobre el snapshot SQLite del colector: mismas formas que app/tests.fakes,
+    sin red. SQLite guarda los booleanos como 0/1 y validate_pedido compara con `is True`: aqui vuelven a bool."""
+    def farm(f):
+        return {"Granja": f["granja"], "Nombre": f["nombre"], "Localidad": f["localidad"],
+                "TipoGranja": f["tipo"], "Vigente": bool(f["vigente"])}
+
+    def get_farms(vigente_only=True):
+        farms = [farm(f) for f in _rows("SELECT * FROM farms ORDER BY granja", db=db) if f["vigente"] or not vigente_only]
+        return {"count": len(farms), "farms": farms}
+
+    def get_farm(granja):
+        r = _rows("SELECT * FROM farms WHERE granja = ?", (granja,), db)
+        if not r:
+            raise LookupError(granja)  # ponytail: validate_pedido lo ve como BRAIN_ERROR, no como 404
+        return {"farm": farm(r[0])}
+
+    def get_farm_lots(granja):
+        lots = [{"Granja": granja, "Lote": l["lote"], "Cantidad": l["cantidad"], "Estado": bool(l["activo"]),
+                 "FechaEntrada": l["fecha_entrada"]} for l in _rows("SELECT * FROM lots WHERE granja = ?", (granja,), db)]
+        return {"count": len(lots), "lots": lots}
+
+    def get_farm_silos(granja):
+        silos = [{"Granja": granja, "Silo": s["silo"], "Capacidad": s["capacidad"]}
+                 for s in _rows("SELECT * FROM silos WHERE granja = ? ORDER BY silo", (granja,), db)]
+        return {"count": len(silos), "silos": silos}
+
+    def get_farm_program(granja):
+        tipo = _rows("SELECT tipo FROM farms WHERE granja = ?", (granja,), db)
+        claves = {"etapa": "Etapa", "silo": "Silo", "pienso": "Pienso", "descripcion": "Descripcion",
+                  "prevista": "Prevista", "real": "Real", "desvio": "Desvio", "desvio_inf": "DesvioInf"}
+        rows = [dict({claves[k]: v for k, v in r.items() if k in claves and v is not None}, Granja=granja)
+                for r in _rows("SELECT * FROM program WHERE granja = ?", (granja,), db)]  # ENGORDE: Etapa; MADRES: Silo
+        return {"program": {"program_type": tipo[0]["tipo"] if tipo else None, "rows": rows}}
+
+    def get_piensos():
+        piensos = [{"Pienso": p["pienso"], "Descripcion": p["descripcion"], "Etapa": p["etapa"],
+                    "Medicado": bool(p["medicado"]), "Principal": bool(p["principal"])}
+                   for p in _rows("SELECT * FROM piensos", db=db)]
+        return {"count": len(piensos), "piensos": piensos}
+
+    return {"get_farms": get_farms, "get_farm": get_farm, "get_farm_lots": get_farm_lots,
+            "get_farm_silos": get_farm_silos, "get_farm_program": get_farm_program, "get_piensos": get_piensos}
+
+
+def preorden(granja, estoque, kg_dia, brain_api, ahora=None):
+    """{"lineas", "kilos"} o None (contrato §6). El motivo del None: preorden_motivo."""
+    return preorden_motivo(granja, estoque, kg_dia, brain_api, ahora)[0]
+
+
+def preorden_motivo(granja, estoque, kg_dia, brain_api, ahora=None):
+    """(pre-orden | None, motivo | None). kg = ceil(kg_dia * 7 / 100) * 100, minimo 5000 (D4);
+    techo = min(espacio libre el dia de entrega, lo que admite la etapa, 27000); techo < 5000 -> None.
+    Pienso y etapa salen de validate_pedido(pedido solo con la granja)["info"] (no se reimplementan las etapas);
+    sugerencia mixta de 2 lineas (PP-10b) -> None. Reparto: silo con mas espacio primero, sin pasar la capacidad.
+    estoque: {silo: kg} de estoque_hoy. brain_api: brain_snapshot(db) (o cualquier Brain API, nunca crea nada)."""
+    ahora = ahora or datetime.now()
+    if not kg_dia:
+        return None, "no elegible: sin consumo (madres o varios lotes)"
+    if not estoque or None in estoque.values():
+        return None, "sin datos de nivel"
+    info = validate_pedido([{"Granja": granja}], brain_api, ahora)["info"]
+    if not info or "madres" in info:
+        return None, "no elegible: granja de madres o sin etapa"
+    if len(info.get("sugerencia") or []) > 1:
+        return None, "pedido mixto de dos etapas: lo pide el granjero"
+    # espacio libre el dia de entrega: el consumo hasta entonces se reparte por capacidad (como estoque_hoy)
+    cap, plazo = info["silos"], plazo_entrega(ahora)
+    cap_total = sum(cap.values())
+    libre = {s: max(0, math.floor(c - max(0.0, float(estoque.get(s) or 0) - kg_dia * plazo * c / cap_total)))
+             for s, c in cap.items()}
+    techo = min(sum(libre.values()), info["hasta_objetivo"], KILOS_MAX_PEDIDO)
+    if techo < KILOS_MIN_PEDIDO:
+        return None, "no cabe un pedido: solo caben %s kg" % fmt_kg(max(0, math.floor(techo)))
+    kilos = min(max(KILOS_MIN_PEDIDO, math.ceil(kg_dia * 7 / 100) * 100), math.floor(techo))
+    partes, falta = [], kilos
+    for s in sorted(libre, key=lambda s: -libre[s]):
+        toma = min(falta, libre[s])
+        if toma > 0:
+            partes.append({"Kilos": fmt_kg(toma), "Silo": s})
+            falta -= toma
+    lineas = [{"Pienso": info["pienso_objetivo"], "LineasPienso": partes}]
+    v = validate_pedido([{"Granja": granja, "Lineas": lineas}], brain_api, ahora)
+    if not v["ok"]:
+        return None, "no valida: " + v["problem"]["text"]
+    return {"lineas": v["pedido"]["Lineas"], "kilos": kilos}, None
 
 
 def verificar(ahora, brain_api, db):

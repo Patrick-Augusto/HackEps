@@ -1,4 +1,4 @@
-"""Prevision de pienso (docs/SDD_PREVISION.md §10). P0: I/O de pre-ordenes; P1: motor de estoque; P2-P3 esperan."""
+"""Prevision de pienso (docs/SDD_PREVISION.md §10). P0: I/O de pre-ordenes; P1: motor de estoque; P2: pre-orden; P3 espera."""
 import json
 import os
 import sqlite3
@@ -9,7 +9,8 @@ from datetime import date, datetime
 import insights
 import prevision
 from tests.fakes import fake_pp_api, load_snapshot
-from tools.unoq.collector import SCHEMA
+from PedidoPienso.pp_rules import validate_pedido
+from tools.unoq.collector import SCHEMA, store
 
 LINEAS = [{"Silo": "1", "Pienso": "CC-21", "Kilos": "5000"}]
 
@@ -171,10 +172,90 @@ class MotorTest(unittest.TestCase):
         self.assertEqual(prevision.entregas_reloj("0002", db), [])
 
 
+def snapshot_db(data=None):
+    """SQLite del colector (collector.store) con la copia de Brain: lo que ve el UNO Q."""
+    d = data or load_snapshot()
+    db = os.path.join(tempfile.mkdtemp(), "t.db")
+    with sqlite3.connect(db) as con:
+        con.executescript(SCHEMA)
+        store(con, 1, d["farms"], {g: (d["lots"][g], d["silos"][g], d["program"][g]["rows"]) for g in d["lots"]},
+              d["piensos"], [])
+    con.close()
+    return db
+
+
+class PreordenTest(unittest.TestCase):
+    def setUp(self):
+        self.kg_dia, self.api = kg_dia_0001(), prevision.brain_snapshot(snapshot_db())
+
+    def test_ejemplo_0001(self):
+        # §6: 600 kg (300/200/100) o 200 kg en total -> 800 kg de 7 dias sube a 5000 de CC-21 en el silo 1
+        for kgs in ((300, 200, 100), (100, 50, 50)):
+            estoque = dict(zip("123", kgs))
+            pre, motivo = prevision.preorden_motivo("0001", estoque, self.kg_dia, self.api, DOMINGO)
+            self.assertIsNone(motivo)
+            self.assertEqual(pre, {"lineas": [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}],
+                                   "kilos": 5000})
+        self.assertEqual(prevision.preorden("0001", estoque, self.kg_dia, self.api, DOMINGO)["kilos"], 5000)
+        # 7000 kg > 5900 de la etapa 2 -> techo 5900; libre el lunes, de mayor a menor (silo 2 lleno hasta su capacidad)
+        pre = prevision.preorden("0001", {"1": 9000, "2": 4000, "3": 6000}, 1000, self.api, DOMINGO)
+        self.assertEqual(pre["kilos"], 5900)
+        self.assertEqual(pre["lineas"][0]["LineasPienso"], [{"Kilos": "5290", "Silo": "2"}, {"Kilos": "610", "Silo": "3"}])  # 9000 - 4000 + 1000 * 9/31
+
+    def test_no_cabe(self):
+        # silos casi llenos el dia de entrega -> no cabe el minimo
+        pre, motivo = prevision.preorden_motivo("0001", {"1": 11000, "2": 8000, "3": 9000}, self.kg_dia, self.api, DOMINGO)
+        self.assertIsNone(pre)
+        self.assertIn("no cabe un pedido", motivo)
+        # ultima etapa casi al maximo (sin etapa siguiente): admite 3000 kg -> None con motivo
+        d = load_snapshot()
+        for r, real in zip(d["program"]["0001"]["rows"], (5450, 12000, 22000, 48000)):
+            r["Real"] = real
+        api = prevision.brain_snapshot(snapshot_db(d))
+        pre, motivo = prevision.preorden_motivo("0001", {"1": 100, "2": 50, "3": 50}, self.kg_dia, api, DOMINGO)
+        self.assertEqual((pre, motivo), (None, "no cabe un pedido: solo caben 3000 kg"))
+        # etapa 2 sin el minimo y sin sitio para 5000: sugerencia mixta (PP-10b) -> fuera de alcance
+        d = load_snapshot()
+        d["program"]["0001"]["rows"][1].update(Desvio=10.0, DesvioInf=0.0)
+        api = prevision.brain_snapshot(snapshot_db(d))
+        pre, motivo = prevision.preorden_motivo("0001", {"1": 100, "2": 50, "3": 50}, self.kg_dia, api, DOMINGO)
+        self.assertIsNone(pre)
+        self.assertIn("mixto", motivo)
+
+    def test_no_elegibles(self):
+        d = load_snapshot()
+        for g in ("0002", "0003"):  # varios lotes, madres (D5)
+            kg_dia = prevision.consumo_diario({"info": insights.lote(d["lots"][g], d["program"][g]["rows"])})
+            silos = {str(s["Silo"]): 0 for s in d["silos"][g]}
+            pre, motivo = prevision.preorden_motivo(g, silos, kg_dia, self.api, DOMINGO)
+            self.assertIsNone(pre)
+            self.assertIn("no elegible", motivo)
+            # aunque llegara un kg_dia, validate_pedido no da etapa (lote a elegir / madres)
+            self.assertIn("no elegible", prevision.preorden_motivo(g, silos, 100, self.api, DOMINGO)[1])
+        self.assertEqual(prevision.preorden_motivo("0001", {"1": 100, "2": None, "3": 50}, self.kg_dia, self.api,
+                                                   DOMINGO), (None, "sin datos de nivel"))
+
+    def test_adaptador_convierte_bools(self):
+        fake = fake_pp_api()
+        for nombre, args in (("get_farms", ()), ("get_farm", ("0001",)), ("get_farm_lots", ("0001",)),
+                             ("get_farm_silos", ("0001",)), ("get_piensos", ())):
+            self.assertEqual(self.api[nombre](*args), fake[nombre](*args), nombre)  # mismas formas que Brain
+        prog = self.api["get_farm_program"]("0001")["program"]
+        self.assertEqual(prog["program_type"], "ENGORDE")
+        self.assertEqual(prog["rows"], fake["get_farm_program"]("0001")["program"]["rows"])
+        self.assertEqual(len(self.api["get_farms"](vigente_only=True)["farms"]),
+                         len(fake["get_farms"](vigente_only=True)["farms"]))
+        # sin convertir (Vigente/Estado = 1 como en SQLite) validate_pedido rechaza la granja: `1 is True` es False
+        crudo = dict(self.api, get_farm=lambda g: {"farm": dict(self.api["get_farm"](g)["farm"], Vigente=1)})
+        pedido = [{"Granja": "0001", "Lineas": [{"Pienso": "CC-21", "LineasPienso": [{"Kilos": "5000", "Silo": "1"}]}]}]
+        self.assertTrue(validate_pedido(pedido, self.api, DOMINGO)["ok"])
+        self.assertEqual(validate_pedido(pedido, crudo, DOMINGO)["problem"]["code"], "FARM_NOT_VIGENTE")
+        crudo = dict(self.api, get_farm_lots=lambda g: {"lots": [dict(l, Estado=int(l["Estado"]))
+                                                                 for l in self.api["get_farm_lots"](g)["lots"]]})
+        self.assertEqual(validate_pedido(pedido, crudo, DOMINGO)["problem"]["code"], "NO_ACTIVE_LOT")
+
+
 class PrevisionPendienteTest(unittest.TestCase):
-    @unittest.skip("P2")
-    def test_preorden(self):
-        """5000 kg de CC-21 en el silo 1 (§6); etapa sin espacio -> None con motivo; multi-lote/madres no elegibles"""
 
     @unittest.skip("P3")
     def test_verificar_idempotente(self):

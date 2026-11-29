@@ -132,7 +132,9 @@ debe_alertar(dias_vacio, plazo) -> bool          # dias_vacio <= plazo + 1   (D3
 
 serie_14d(total_kg, kg_dia, entregas_futuras, ahora) -> [{fecha, kg}]   # para o BI
 
-preorden(granja, estoque, kg_dia, info_validacion) -> {"lineas", "kilos"} | None
+preorden(granja, estoque, kg_dia, brain_api, ahora=None) -> {"lineas", "kilos"} | None
+    # preorden_motivo(...) -> (pre-orden | None, motivo | None): o mesmo, com o motivo do None (P3 registra)
+    # brain_api = prevision.brain_snapshot(db): Brain API só leitura sobre o SQLite, bools convertidos
     # kg = ceil(kg_dia × 7 / 100) × 100, no mínimo 5000 (KILOS_MIN_PEDIDO)        (D4)
     # teto = min(espaço livre nos silos no dia da entrega, máximo que a etapa admite, 27000)
     # se teto < 5000 → None (motivo registrado: "no cabe un pedido")
@@ -332,6 +334,7 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 |---|---|---|---|
 | 29/11 | — | Documento criado | Pedido do time: previsão para a granja nunca ficar sem pienso |
 | 29/11 | §3,5–11 | Revisão adversarial (ecc:architect): I9 (pedido a caminho), reserva do alerta antes do Brain, `PreordenId` do `prev`, bools do SQLite, entregas de `turns` com dedupe, `scheduled_at`/120 chars/janela 08–21, timeouts, ordem da oferta, `DASH_TOKEN`, grafo (P6←P2, P5b←P5a) | 3 críticos + 7 importantes encontrados antes de executar |
+| 29/11 | P2 (§6) | `preorden` recebe `brain_api` (o snapshot) em vez de `info_validacion` e calcula o `info` ela mesma; `preorden_motivo` devolve o motivo do `None`; espaço livre = capacidade − estoque projetado até a entrega (consumo rateado) | Um só lugar chama `validate_pedido` (info + validação final) e o contrato `| None` fica intacto |
 
 ## 13. Riscos
 
