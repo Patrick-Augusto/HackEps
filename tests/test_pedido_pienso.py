@@ -24,6 +24,12 @@ def check(pedidos, api=None):
     return validate_pedido(pedidos, api or fake_pp_api(), ahora=AHORA)
 
 
+def con_silos(sugerencia, silo):
+    """La propuesta (sin silo) con el silo que dice el usuario."""
+    return [{"Pienso": l["Pienso"], "LineasPienso": [dict(lp, Silo=silo) for lp in l["LineasPienso"]]}
+            for l in copy.deepcopy(sugerencia)]
+
+
 def code(res):
     return res["problem"]["code"] if res["problem"] else "OK"
 
@@ -272,7 +278,7 @@ class FlowTest(unittest.TestCase):
 
     def test_llm_drops_order_keeps_previous(self):
         capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
-        self.assertIn("Etapa 2", capture["reply"])  # mensaje informativo de la granja
+        self.assertIn("etapa 2", capture["reply"])  # mensaje informativo de la granja
         out, _ = turn("eh", llm("PP_CAPTURE", []), prev=capture["agent_state"])
         self.assertEqual(out["agent_state"]["ModelParms"]["Pedido"][0]["Granja"], "0001")
 
@@ -396,11 +402,14 @@ class GuidedFlowTest(unittest.TestCase):
 
     def test_order_47_in_three_turns(self):
         out, _ = turn("Pide pienso para la granja 1", llm("PP_CAPTURE", pedido("0001")))
-        self.assertIn("de 5000 a 5900 kg", out["reply"])  # rango real, no "pendiente 2900" (< mínimo)
-        self.assertIn("Te propongo 5000 kg en silo 1", out["reply"])
+        self.assertIn("faltan 2900 kg de CC-21", out["reply"])  # pendiente = Prevista - Real
+        self.assertIn("te propongo 5000", out["reply"])  # subido al mínimo por pedido
+        self.assertIn("¿En qué silo o silos los pongo?", out["reply"])  # el silo nunca se elige por él
         self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
 
-        out, api = turn("Sí, en ese.", llm("PP_CAPTURE", pedido("0001", lote="03")), prev=out["agent_state"])
+        # El LLM copia la Sugerencia con el silo dicho (prompt: "la acepta con un cambio")
+        out, api = turn("En el silo 1.", llm("PP_CAPTURE", pedido("0001", ("CC-21", [("", "1")]), lote="03")),
+                        prev=out["agent_state"])
         self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
         self.assertIn("CC-21 5000 kg silo 1", out["reply"])
         self.assertEqual(api["created"], [])  # aceptar la propuesta nunca crea
@@ -411,7 +420,11 @@ class GuidedFlowTest(unittest.TestCase):
 
     def test_ask_agent_to_decide_in_first_message(self):
         out, api = turn("Pide lo que falta para Los Almendros", llm("PP_CAPTURE", pedido("los almendros")))
-        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        # Propone los kilos pero pregunta el silo (no repregunta la granja ni si es pedido o recordatorio)
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+        self.assertTrue(out["reply"].startswith("Los Almendros (engorde), etapa 2: faltan 2900 kg de CC-21."))
+        self.assertIn("¿En qué silo o silos los pongo?", out["reply"])
+        self.assertNotIn("silo 1", out["reply"])
         self.assertEqual(api["created"], [])
 
     def test_plain_yes_without_offer_does_not_fill(self):
@@ -433,7 +446,8 @@ class GuidedFlowTest(unittest.TestCase):
         offer, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))
         info, _ = turn("¿qué silos hay?", llm("PP_INFO_SILOS", []), prev=offer["agent_state"])
         out, api = turn("vale", llm("PP_CAPTURE", pedido("0001")), prev=info["agent_state"])
-        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CONFIRM")
+        self.assertEqual(out["agent_state"]["ModelParms"]["Estado"], "PP_CAPTURE")
+        self.assertIn("¿En qué silo o silos los pongo?", out["reply"])  # aceptada: solo falta el silo
         self.assertEqual(api["created"], [])
 
     def test_full_stage_proposes_next_stage(self):
@@ -450,7 +464,8 @@ class GuidedFlowTest(unittest.TestCase):
         sug = res["info"]["sugerencia"]
         self.assertEqual([l["Pienso"] for l in sug], ["CC-31", "CC-41"])
         self.assertIn("mezcla las dos etapas", res["problem"]["text"])
-        mixed = check([dict(pedido("0009")[0], Lineas=sug)], fake_pp_api(data))
+        self.assertEqual([lp["Silo"] for l in sug for lp in l["LineasPienso"]], ["", ""])  # sin silo
+        mixed = check([dict(pedido("0009")[0], Lineas=con_silos(sug, "1"))], fake_pp_api(data))
         self.assertEqual(code(mixed), "OK")
         self.assertEqual(kilos(mixed["pedido"]), KILOS_MIN_PEDIDO)
 
@@ -459,9 +474,12 @@ class GuidedFlowTest(unittest.TestCase):
         for farm in snap["farms"]:
             info = check(pedido(farm["Granja"]))["info"] or {}
             if info.get("sugerencia"):
-                res = check([dict(pedido(farm["Granja"])[0], Lineas=info["sugerencia"])])
+                # el usuario dice todos los silos de la granja: el reparto cumple capacidades y límites
+                todos = " y ".join(info["silos"])
+                res = check([dict(pedido(farm["Granja"])[0], Lineas=con_silos(info["sugerencia"], todos))])
                 self.assertEqual(code(res), "OK", farm["Granja"])
-                self.assertLessEqual(kilos(res["pedido"]), KILOS_MAX_PEDIDO)
+                for parte in res["pedidos"]:
+                    self.assertLessEqual(kilos(parte), KILOS_MAX_PEDIDO)
 
     def test_info_pedido_uses_captured_farm(self):
         capture, _ = turn("granja 1", llm("PP_CAPTURE", pedido("0001")))

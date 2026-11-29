@@ -4,13 +4,16 @@ validate_pedido(pedidos, brain_api) -> {
     "ok": bool,
     "pedido": dict,          # pedido normalizado (codigos oficiales, kilos numericos en str)
     "problem": None | {"code", "campo", "text", "voice"},   # el primer problema, uno cada vez
-    "info": None | {"granja", "silos", "etapa", "pienso_principal", "descripcion", "pendiente",
-                    "hasta", "siguiente", "sugerencia"}  (ENGORDE) | {"granja", "silos", "madres"} (MADRES),
+    "info": None | {"granja", "nombre", "silos", "etapa", "pienso_principal", "descripcion", "pendiente",
+                    "minimo", "hasta", "siguiente", "sugerencia"}  (ENGORDE) | {"granja", "silos", "madres"} (MADRES),
+    # pendiente = Prevista - Real (lo que falta, regla opcional 5); minimo = min - Real (lo justo para
+    # pasar de etapa, si el usuario pide "lo mínimo"). sugerencia: Lineas propuestas SIN silo (Silo "").
     "pedidos": [dict],       # pedido ya dividido en trozos de 5000-27000 kg (regla opcional 2); [pedido] si no
 }
 """
 import copy
 import math
+import re
 from datetime import datetime, timedelta
 
 from PedidoPienso.pp_matching import norm, resolve
@@ -221,11 +224,11 @@ def _validate(pedidos, pedido, api, ahora, state):
         objetivo, sugerencia = actual, None
         siguiente = actual + 1 if actual + 1 in etapas else None
         if cabe(actual) >= KILOS_MIN_PEDIDO:
-            sugerencia = _sugerir(principal["pienso"], principal["prevista"] - principal["real"], cabe(actual), silos)
+            sugerencia = _sugerir(principal["pienso"], principal["prevista"] - principal["real"], cabe(actual))
         elif siguiente and principal["real"] >= principal["min"]:
             objetivo = siguiente
             sugerencia = _sugerir(etapas[siguiente]["pienso"], etapas[siguiente]["prevista"] - etapas[siguiente]["real"],
-                                  cabe(siguiente), silos)
+                                  cabe(siguiente))
         elif siguiente and principal["min"] - principal["real"] <= cabe(actual):
             # Mínimo de la etapa sin alcanzar y no cabe un pedido entero: pedido mixto (PP-10b). Lo justo
             # del pienso actual para llegar a su mínimo y el resto, hasta 5000, del de la etapa siguiente.
@@ -233,12 +236,13 @@ def _validate(pedidos, pedido, api, ahora, state):
             actual_k = math.ceil(principal["min"] - principal["real"])
             sugerencia = _mixto([(principal["pienso"], actual_k),
                                  (etapas[siguiente]["pienso"], KILOS_MIN_PEDIDO - actual_k)],
-                                cabe(siguiente), silos)
+                                cabe(siguiente))
         dest = etapas[objetivo]
         state["info"] = {
-            "granja": granja, "silos": silos,
+            "granja": granja, "nombre": nombre, "silos": silos,
             "etapa": actual, "pienso_principal": principal["pienso"], "descripcion": principal["descripcion"],
-            "pendiente": max(0.0, principal["prevista"] - principal["real"]), "hasta": cabe(actual),
+            "pendiente": max(0.0, principal["prevista"] - principal["real"]),
+            "minimo": max(0.0, principal["min"] - principal["real"]), "hasta": cabe(actual),
             "siguiente": etapas.get(actual + 1, {}).get("pienso"),
             "objetivo": objetivo, "pienso_objetivo": dest["pienso"], "hasta_objetivo": cabe(objetivo),
             "sugerencia": sugerencia,
@@ -315,9 +319,19 @@ def _validate(pedidos, pedido, api, ahora, state):
 
     # --- R8 por linea + R7 silo oficial
     plano = []  # (indice_linea, pienso, kilos, silo)
+    propuesta = {}  # pienso -> kilos propuestos (solo si se propuso algo)
+    for l in (state["info"] or {}).get("sugerencia") or []:
+        propuesta[l["Pienso"]] = sum(float(lp["Kilos"]) for lp in l["LineasPienso"])
+    if propuesta and _kilos_por_pienso(lineas) == propuesta and not any(
+            str(lp.get("Silo") or "").strip() for l in lineas for lp in l.get("LineasPienso") or [] if isinstance(lp, dict)):
+        # Propuesta aceptada ("pide lo que falta", "sí"): falta el silo, que se pregunta siempre.
+        return _problem("MISSING", "Silo", *_pregunta_pienso(state["info"]))
     for i, linea in enumerate(lineas):
         partes = [lp for lp in (linea.get("LineasPienso") or []) if isinstance(lp, dict)]
-        linea["LineasPienso"] = partes
+        problema = _repartir(linea, partes, silos, propuesta.get(linea["Pienso"]))
+        if problema:
+            return problema
+        partes = linea["LineasPienso"]
         if not partes:
             return _problem("MISSING", "Kilos", "¿Cuántos kilos de {} y en qué silo?".format(linea["Pienso"]),
                             "¿Cuántos kilos y en qué silo?")
@@ -466,36 +480,65 @@ def dividir_pedido(pedido):
     return pedidos
 
 
-def _sugerir(pienso, pendiente, hasta, silos):
-    """Pedido propuesto del pienso de la etapa: lo pendiente hasta la Prevista, subido al mínimo por
-    pedido y recortado a lo que cabe y a un pedido. Un silo si alguno lo admite; si no, los más grandes."""
+def _sugerir(pienso, pendiente, hasta):
+    """Pedido propuesto del pienso de la etapa: lo pendiente hasta la Prevista (Prevista - Real), subido
+    a 100 kg y al mínimo por pedido, y recortado a lo que cabe (máximo de la etapa y silos de la granja).
+    Más de 27000 kg no se recorta: validate_pedido lo divide en varios pedidos y la pregunta lo dice."""
     if hasta < KILOS_MIN_PEDIDO:
         return None
-    # ponytail: como mucho un pedido (27000); más se pide aparte o lo divide validate_pedido
-    kilos = min(math.floor(hasta), KILOS_MAX_PEDIDO, max(KILOS_MIN_PEDIDO, math.ceil(max(0.0, pendiente) / 100) * 100))
-    return _mixto([(pienso, kilos)], hasta, silos)
+    kilos = min(math.floor(hasta), max(KILOS_MIN_PEDIDO, math.ceil(max(0.0, pendiente) / 100) * 100))
+    return _mixto([(pienso, kilos)], hasta)
 
 
-def _mixto(piezas, hasta_ultima, silos):
-    """[(pienso, kilos)] -> Lineas, repartiendo en silos (uno si cabe, si no los más grandes) sin pasar
-    su capacidad. None si no cabe o la última pieza supera lo que admite su etapa."""
+def _mixto(piezas, hasta_ultima):
+    """[(pienso, kilos)] -> Lineas SIN silo (Silo ""): el silo lo dice siempre el usuario, nunca se
+    elige por él. None si la última pieza supera lo que admite su etapa (hasta_ultima ya incluye silos)."""
     if piezas[-1][1] > hasta_ultima:
         return None
-    libre, lineas = dict(silos), []
-    for pienso, kilos in piezas:
-        cabe = [s for s in libre if libre[s] >= kilos]
-        orden = cabe[:1] or sorted(libre, key=lambda s: -libre[s])
-        partes, falta = [], kilos
-        for s in orden:
-            toma = min(falta, libre[s])
-            if toma > 0:
-                partes.append({"Kilos": fmt_kg(toma), "Silo": s})
-                libre[s] -= toma
-                falta -= toma
-        if falta > 0:
-            return None
-        lineas.append({"Pienso": pienso, "LineasPienso": partes})
-    return lineas
+    return [{"Pienso": p, "LineasPienso": [{"Kilos": fmt_kg(k), "Silo": ""}]} for p, k in piezas]
+
+
+_SEP_SILOS = re.compile(r"\s*(?:,|/|&|\+|\by\b|\be\b|\bi\b)\s*")
+
+
+def _repartir(linea, partes, silos, propuestos):
+    """Varios silos con un solo total ("12300 en el 1 y el 3"), o silos sin kilos justo después de
+    proponerlos ("en el 1 y el 3" tras "faltan 12300 kg"): reparte el total a partes iguales entre los
+    silos dichos, sin pasar la capacidad de ninguno (lo que no cabe en uno pasa a los demás).
+    Solo usa los silos que dijo el usuario. Devuelve un problema si no caben; si no hay nada que
+    repartir deja la línea como estaba y la validación normal pregunta lo que falte."""
+    linea["LineasPienso"] = partes
+    nombres, con_kilos = [], []
+    for lp in partes:
+        kilos = parse_kilos(lp.get("Kilos"))
+        if kilos is not None:
+            con_kilos.append(kilos)
+        nombres += [t for t in _SEP_SILOS.split(str(lp.get("Silo") or "").strip()) if t]
+    if len(con_kilos) > 1 or not nombres or (con_kilos and len(nombres) == 1):
+        return None  # kilos por silo, o un silo con sus kilos: caso normal
+    total = con_kilos[0] if con_kilos else propuestos
+    if not total or total <= 0:
+        return None
+    elegidos = []
+    for t in nombres:
+        r = resolve(t, [(s, "") for s in silos])
+        if r["status"] != "ok":
+            return None  # la validación normal dice qué silos hay
+        if r["value"] not in elegidos:
+            elegidos.append(r["value"])
+    capacidad = sum(silos[s] for s in elegidos)
+    if total > capacidad:
+        return _problem("SILO_OVER_CAPACITY", "Silo",
+                        "En el silo {} caben {} kg y son {} kg de {}. Añade otro silo o pide menos kilos.".format(
+                            " y ".join(elegidos), fmt_kg(capacidad), fmt_kg(total), linea["Pienso"]),
+                        "No caben en esos silos. Añade otro silo o pide menos kilos.")
+    reparto, queda = {}, total
+    orden = sorted(elegidos, key=lambda s: silos[s])  # de menor a mayor: el pequeño se llena antes
+    for n, s in enumerate(orden):
+        reparto[s] = queda if n == len(orden) - 1 else min(silos[s], math.floor(queda / (len(orden) - n)))
+        queda -= reparto[s]
+    linea["LineasPienso"] = [{"Kilos": fmt_kg(reparto[s]), "Silo": s} for s in elegidos]
+    return None
 
 
 def _rango(info):
@@ -506,13 +549,31 @@ def _rango(info):
 
 
 def sugerencia_texto(sugerencia):
-    if len(sugerencia) > 1:  # mixto: nombra cada pienso
-        return " + ".join("{} {} kg silo {}".format(l["Pienso"], lp["Kilos"], lp["Silo"])
-                          for l in sugerencia for lp in l["LineasPienso"])
-    partes = sugerencia[0]["LineasPienso"]
-    if len(partes) == 1:
-        return "{} kg en silo {}".format(partes[0]["Kilos"], partes[0]["Silo"])
-    return ", ".join("{} kg silo {}".format(lp["Kilos"], lp["Silo"]) for lp in partes)
+    """"12300 kg de CC-31" o, si es mixto, "CC-31 1500 kg + CC-41 3500 kg". Sin silo: no se propone."""
+    if len(sugerencia) > 1:
+        return " + ".join("{} {} kg".format(l["Pienso"], _kilos_linea(l)) for l in sugerencia)
+    return "{} kg de {}".format(_kilos_linea(sugerencia[0]), sugerencia[0]["Pienso"])
+
+
+def _varios_pedidos(kilos):
+    if kilos <= KILOS_MAX_PEDIDO:
+        return ""
+    return " Son más de {} kg: irá en {} pedidos.".format(KILOS_MAX_PEDIDO, math.ceil(kilos / KILOS_MAX_PEDIDO))
+
+
+def _kilos_por_pienso(lineas):
+    out = {}
+    for l in lineas:
+        for lp in l.get("LineasPienso") or []:
+            kilos = parse_kilos((lp or {}).get("Kilos")) if isinstance(lp, dict) else None
+            if kilos is None:
+                return None
+            out[l.get("Pienso")] = out.get(l.get("Pienso"), 0.0) + kilos
+    return out
+
+
+def _kilos_linea(linea):
+    return fmt_kg(sum(float(lp["Kilos"]) for lp in linea["LineasPienso"]))
 
 
 def _pregunta_pienso(info):
@@ -525,23 +586,40 @@ def _pregunta_pienso(info):
         return ("Granja {} de madres. Cada silo lleva su pienso:\n{}\n¿Qué silo y cuántos kilos? Mínimo 5000 kg.".format(
                     info["granja"], "\n".join(filas[:5] + extra)),
                 "Dime el silo y los kilos. Mínimo cinco mil.")
-    cabecera = "Etapa {}: {} ({})".format(info["etapa"], info["pienso_principal"], info["descripcion"])
+    granja = "{} (engorde)".format(info.get("nombre") or info["granja"])
     sug = info.get("sugerencia")
+    pregunta_silo = "¿En qué silo o silos los pongo?"
     if info["objetivo"] != info["etapa"]:
-        cabecera = "Etapa {} ({}) casi llena: solo admite {} kg.\nEtapa {}: {}".format(
-            info["etapa"], info["pienso_principal"], fmt_kg(math.floor(info["hasta"])),
+        cabecera = "{}, etapa {} ({}) casi llena: solo admite {} kg.\nEtapa {}: {}".format(
+            granja, info["etapa"], info["pienso_principal"], fmt_kg(math.floor(info["hasta"])),
             info["objetivo"], info["pienso_objetivo"])
+        if not sug:
+            return ("{}\nNo admite el mínimo de 5000 kg por pedido.".format(cabecera),
+                    "Esta etapa no admite un pedido más.")
+        if len(sug) > 1:
+            return ("{}\nPara llegar a {} kg, mezcla las dos etapas: {}.\n¿En qué silo pongo cada pienso?".format(
+                        cabecera, KILOS_MIN_PEDIDO, sugerencia_texto(sug)),
+                    "Te propongo un pedido mixto de cinco mil kilos. ¿En qué silos lo pongo?")
+        return ("{}\nTe propongo {}.{} {}".format(cabecera, sugerencia_texto(sug),
+                                                  _varios_pedidos(float(_kilos_linea(sug[0]))), pregunta_silo),
+                "Te propongo {} kilos de {}. ¿En qué silo los pongo?".format(_kilos_linea(sug[0]), sug[0]["Pienso"]))
+    cabecera = "{}, etapa {}".format(granja, info["etapa"])
     if not sug:
-        return ("{}\nNo admite el mínimo de 5000 kg por pedido.".format(cabecera),
+        return ("{}: {}\nNo admite el mínimo de 5000 kg por pedido.".format(cabecera, info["pienso_principal"]),
                 "Esta etapa no admite un pedido más.")
-    kilos = fmt_kg(sum(float(lp["Kilos"]) for l in sug for lp in l["LineasPienso"]))
-    if len(sug) > 1:
-        return ("{}\nPara llegar a {} kg, mezcla las dos etapas.\nTe propongo {}.\n¿Lo preparo? Di sí, o dime kilos y silo.".format(
-                    cabecera, KILOS_MIN_PEDIDO, sugerencia_texto(sug)),
-                "Te propongo un pedido mixto de {} kilos. ¿Lo preparo?".format(kilos))
-    return ("{}\nPuedes pedir de {} a {} kg.\nTe propongo {}.\n¿Lo preparo? Di sí, o dime kilos y silo.".format(
-                cabecera, KILOS_MIN_PEDIDO, fmt_kg(math.floor(info["hasta_objetivo"])), sugerencia_texto(sug)),
-            "Te propongo {} kilos de {}. ¿Lo preparo?".format(kilos, info["pienso_objetivo"]))
+    pienso, kilos = sug[0]["Pienso"], float(_kilos_linea(sug[0]))
+    pendiente = round(info["pendiente"])
+    if pendiente == kilos:
+        texto = "{}: faltan {} kg de {}.".format(cabecera, fmt_kg(kilos), pienso)
+    elif pendiente < kilos:  # subido al mínimo por pedido
+        texto = "{}: faltan {} kg de {}. El mínimo por pedido es {} kg: te propongo {}.".format(
+            cabecera, fmt_kg(pendiente), pienso, KILOS_MIN_PEDIDO, fmt_kg(kilos))
+    else:  # recortado a lo que cabe en la etapa y en los silos
+        texto = "{}: faltan {} kg de {}, pero solo caben {}: te propongo {}.".format(
+            cabecera, fmt_kg(pendiente), pienso, fmt_kg(kilos), fmt_kg(kilos))
+    return ("{}{}\n{}".format(texto, _varios_pedidos(kilos), pregunta_silo),
+            "{} {} kilos de {}. ¿En qué silo los pongo?".format(
+                "Faltan" if pendiente == kilos else "Te propongo", fmt_kg(kilos), pienso))
 
 
 def resumen(pedido, partes=None):
