@@ -22,7 +22,7 @@ QUESTION_FIRST = {"que", "cual", "cuanto", "cuantos", "cuanta", "como", "donde",
 CONFIRM_FIRST = YES_FIRST | {"confirmo", "confirma", "correcto"}
 # Peticiones de otro agente: se reconoce sin el LLM.
 OTRO_AGENTE = re.compile(r"\b(recuerdame|recordatorio|recordar|alarma|avisame|despiertame|temporizador)\b")
-MENOS = re.compile(r"\bmenos (de )?\d")
+MENOS = re.compile(r"(?<!\bno )(?<!\bal )\bmenos (de )?\d")  # "no menos de 6000" / "al menos 6000" no son negativos
 
 
 def _es_si(texto):
@@ -121,6 +121,9 @@ class PedidoPiensoAgent:
             return self.build_default_state()
 
         if str(previous_state.get("ModelName") or "").strip() != self.AGENT_NAME:
+            return self.build_default_state()
+
+        if not isinstance(previous_state.get("ModelParms"), dict):
             return self.build_default_state()
 
         return previous_state
