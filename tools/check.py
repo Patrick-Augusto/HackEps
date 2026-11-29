@@ -9,7 +9,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE = "f569dcd"
-CONFIG_KEYS = ("DEVICE_ID", "PUBLIC_ENDPOINT_URL", "LOCAL_PORT")
+CONFIG_KEYS = ("DEVICE_ID", "PUBLIC_ENDPOINT_URL", "LOCAL_PORT", "BRAIN_BASE_URL")  # BRAIN_BASE_URL: organizers moved Brain (29/11)
 # M-03 (OTA kept) + S15 fonts: these files are legitimately changed vs upstream.
 FIRMWARE_ALLOWED = {
     "watch_chatbot/watch_ui.cpp", "watch_chatbot/watch_app.cpp", "watch_chatbot/watch_app.h",
