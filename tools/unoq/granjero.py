@@ -7,13 +7,15 @@ Conversaciones y logs siguen en el panel interno (dashboard.py, solo red local).
 """
 import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 from flask import Blueprint, abort, jsonify, redirect, send_from_directory
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import insights  # noqa: E402
+import prevision  # noqa: E402
 from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO  # noqa: E402
+from tools.unoq.dashboard import motivo_no_elegible  # noqa: E402  (misma regla D5 que el panel)
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bi", "dist")
@@ -33,9 +35,36 @@ def _programa(g):
     return out
 
 
-def bi(hoy=None):
+PREVISION = ("kg_dia", "estoque", "dias_hasta_vacio", "plazo", "alerta", "serie_14d", "preorden", "motivo")
+
+
+def _prevision(g, ahora):
+    """Pienso en los silos (SDD_PREVISION §9): lista cerrada PREVISION, nunca filas del SQLite (I8).
+    motivo: None si hay prevision; "sin datos" sin nivel del panel; "no elegible: ..." fuera de D5."""
+    out = dict.fromkeys(PREVISION, None)
+    out["motivo"] = motivo_no_elegible(g)
+    if out["motivo"]:
+        return out
+    kg_dia = prevision.consumo_diario(g)
+    puntos, entregas = prevision.ultimos_puntos(g["granja"], DB), prevision.entregas_reloj(g["granja"], DB)
+    estoque = prevision.estoque_hoy(puntos, entregas, kg_dia, ahora) if puntos else {}
+    if not estoque or None in estoque.values():
+        return dict(out, motivo="sin datos")
+    total, plazo = sum(estoque.values()), prevision.plazo_entrega(ahora)
+    dias = prevision.dias_hasta_vacio(total, kg_dia)
+    alerta = prevision.debe_alertar(dias, plazo)
+    # La pre-orden que prepararia el job (P2), solo en alerta; del pedido salen los kilos y el pienso.
+    pre = prevision.preorden(g["granja"], estoque, kg_dia, prevision.brain_snapshot(DB), ahora) if alerta else None
+    futuras = [e for e in entregas if e["fecha_entrega"] > ahora.strftime("%Y%m%d")]
+    return dict(out, kg_dia=round(kg_dia, 1), estoque=round(total), dias_hasta_vacio=round(dias, 1), plazo=plazo,
+                alerta=alerta, serie_14d=prevision.serie_14d(total, kg_dia, futuras, ahora),
+                preorden={"kilos": pre["kilos"], "pienso": pre["lineas"][0]["Pienso"]} if pre else None)
+
+
+def bi(hoy=None, ahora=None):
     """Todo cruzado por granja: lote x programa (Brain) x silos x clima x pedidos del reloj (SQLite)."""
-    hoy = hoy or date.today()
+    ahora = ahora or datetime.now()
+    hoy = hoy or ahora.date()
     granjas, programa, silos, clima, pedidos = [], [], [], {}, []
     for g in insights.granjas(DB):
         info, etapas = g["info"] or {}, _programa(g)
@@ -56,7 +85,7 @@ def bi(hoy=None):
             "capacidad_silos": capacidad, "silos": len(g["silos"]),
             "tmax": max((d["tmax"] for d in g["clima"]), default=None),
             "pedidos_kg": sum(p["kilos"] for p in g["pedidos"]), "pedidos": len(g["pedidos"]),
-            "avisos": g["avisos"],
+            "avisos": g["avisos"], "prevision": _prevision(g, ahora),
         })
         programa += etapas
         piensos = {}

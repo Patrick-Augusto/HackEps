@@ -213,7 +213,8 @@ botão **"Verificar ahora"**; lista das últimas pré-ordens e alertas. Valida: 
 Todo POST exige o token da variável `DASH_TOKEN` (campo oculto no formulário); sem ele → 403. Sem eco de entrada no HTML.
 
 **BI (`/granja/api/bi` + React):** campo `prevision` por granja `{kg_dia, estoque, dias_hasta_vacio,
-plazo, alerta, serie_14d: [{fecha, kg}], preorden: {kilos, pienso} | null}` (lista fechada, I8). Gráfico
+plazo, alerta, serie_14d: [{fecha, kg}], preorden: {kilos, pienso} | null, motivo}` (lista fechada, I8; sempre as
+mesmas chaves: sem previsão os campos vêm `null` e `motivo` = `"sin datos"` ou `"no elegible: …"`). Gráfico
 **"Pienso en los silos, próximos 14 días"** (shadcn `AreaChart`): área do estoque, linha de referência do
 nível de alerta (consumo × (prazo + 1)), marca da data de entrega; frase no resumo do dia
 ("Los Almendros se queda sin pienso el martes; hay un pedido preparado.").
@@ -335,6 +336,7 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 | 29/11 | — | Documento criado | Pedido do time: previsão para a granja nunca ficar sem pienso |
 | 29/11 | §3,5–11 | Revisão adversarial (ecc:architect): I9 (pedido a caminho), reserva do alerta antes do Brain, `PreordenId` do `prev`, bools do SQLite, entregas de `turns` com dedupe, `scheduled_at`/120 chars/janela 08–21, timeouts, ordem da oferta, `DASH_TOKEN`, grafo (P6←P2, P5b←P5a) | 3 críticos + 7 importantes encontrados antes de executar |
 | 29/11 | P2 (§6) | `preorden` recebe `brain_api` (o snapshot) em vez de `info_validacion` e calcula o `info` ela mesma; `preorden_motivo` devolve o motivo do `None`; espaço livre = capacidade − estoque projetado até a entrega (consumo rateado) | Um só lugar chama `validate_pedido` (info + validação final) e o contrato `| None` fica intacto |
+| 29/11 | P6 (§9) | `prevision` ganha a chave `motivo` (null com previsão; "sin datos" / "no elegible: …"); `preorden` do BI = `prevision.preorden` calculada só em alerta | O BI precisa dizer por que não há gráfico sem abrir outro campo; a pré-ordem mostrada é a mesma que o job prepararia |
 
 ## 13. Riscos
 

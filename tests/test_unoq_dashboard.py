@@ -71,6 +71,44 @@ class GranjeroBITest(unittest.TestCase):
         self.assertNotIn("creado: 5000 kg", raw)  # the agent's reply text never reaches the public URL
         self.assertNotIn("user_text", raw)
 
+    def test_prevision_closed_fields_and_14_day_series(self):
+        from datetime import datetime
+        from tools.unoq import collector, granjero
+        ahora = datetime(2026, 11, 29, 10, 0)
+        with sqlite3.connect(serve.DB) as con:
+            con.executescript(collector.SCHEMA)
+            for t in ("farms", "lots", "silos", "program", "piensos", "silo_nivel", "turns"):
+                con.execute("DELETE FROM " + t)
+            con.executemany("INSERT INTO farms VALUES (?,?,?,?,?)", [
+                ("0001", "Los Almendros", "LLEIDA", "ENGORDE", 1), ("0002", "La Pared", "LLEIDA", "MADRES", 1),
+                ("0003", "El Pino", "LLEIDA", "ENGORDE", 1)])
+            con.executemany("INSERT INTO lots VALUES (?,?,?,?,?)", [("0001", "03", 1420, 1, "2026-07-20T00:00:00"),
+                                                                   ("0003", "01", 900, 1, "2026-07-20T00:00:00")])
+            con.executemany("INSERT INTO silos VALUES (?,?,?)", [("0001", "1", 12000), ("0001", "2", 9000),
+                                                                ("0003", "1", 10000)])
+            con.executemany("INSERT INTO program VALUES (?,?,?,?,?,?,?,?,?)", [
+                ("0001", "2", None, "CC-21", "Prestarter", 30000, 14550, 10, 10),
+                ("0003", "2", None, "CC-21", "Prestarter", 30000, 9000, 10, 10)])
+            con.execute("INSERT INTO piensos VALUES ('CC-21','Prestarter',2,0,1)")
+            con.executemany("INSERT INTO silo_nivel VALUES (?,?,?,?,?)",
+                            [(ahora.timestamp(), "0001", "1", 150, "manual"), (ahora.timestamp(), "0001", "2", 50, "manual")])
+        p = {g["granja"]: g["prevision"] for g in granjero.bi(ahora=ahora)["granjas"]}
+        for v in p.values():
+            self.assertEqual(set(v), set(granjero.PREVISION))  # I8: closed list, same keys in every state
+        self.assertEqual(p["0002"]["motivo"], "no elegible: madres")
+        self.assertEqual((p["0003"]["motivo"], p["0003"]["serie_14d"]), ("sin datos", None))
+        a = p["0001"]
+        self.assertIsNone(a["motivo"])
+        self.assertEqual((a["estoque"], a["plazo"], a["alerta"]), (200, 1, True))  # 200 kg / ~111 kg/dia <= 1 + 1
+        self.assertEqual(len(a["serie_14d"]), 14)
+        self.assertEqual(set(a["serie_14d"][0]), {"fecha", "kg"})
+        self.assertEqual(a["serie_14d"][0], {"fecha": "2026-11-29", "kg": 200.0})
+        self.assertEqual(a["preorden"], {"kilos": 5000, "pienso": "CC-21"})
+        add_turn(3000, "PedidoPienso", "PP_CONFIRM", "Tengo preparado un pedido secreto para Los Almendros")
+        raw = serve.app.app.test_client().get("/granja/api/bi").get_data(as_text=True)
+        self.assertIn('"prevision"', raw)
+        self.assertNotIn("pedido secreto", raw)  # the public URL never carries conversation text
+
 
 class SilosTest(unittest.TestCase):
     """Panel 'Silos' (SDD_PREVISION §9): the only write in the dashboard, gated by DASH_TOKEN."""
