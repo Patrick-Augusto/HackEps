@@ -176,7 +176,7 @@ class SilosTest(unittest.TestCase):
         self.assertIn('action="/silos/login"', page)  # read-only: only the login form
         self.assertIn('type="password" name="token"', page)
         self.assertNotIn('action="/silos/nivel"', page)
-        self.assertIn('<meta name="referrer" content="no-referrer">', page)
+        self.assertIn('<meta name="referrer" content="same-origin">', page)
         self.assertNotIn('action="/silos/nivel"', self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True))
         r = self.login()
         self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos"))

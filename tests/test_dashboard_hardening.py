@@ -110,6 +110,16 @@ class LocalOnlyTest(unittest.TestCase):
                 self.assertEqual(dashboard.dash.test_client().post("/silos/verificar").status_code, 403)
             v.assert_not_called()
 
+    def test_browser_post_from_the_panel_is_same_origin(self):
+        # "no-referrer" made browsers send Origin: null on the panel's own forms, so every write was a 403.
+        with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "127.0.0.1"}):
+            os.environ.pop("HACKEPS_DASH_TOKEN", None)
+            c = dashboard.dash.test_client()
+            self.assertIn('<meta name="referrer" content="same-origin">', c.get("/?tab=silos").get_data(as_text=True))
+            with mock.patch("tools.unoq.dashboard.prevision.verificar", return_value=[]):
+                self.assertEqual(c.post("/silos/verificar", headers={"Origin": "http://localhost"}).status_code, 303)
+                self.assertEqual(c.post("/silos/verificar", headers={"Origin": "null"}).status_code, 403)
+
     def test_token_set_still_requires_it_even_on_loopback(self):
         with mock.patch.dict(os.environ, {"HACKEPS_DASH_HOST": "127.0.0.1", "HACKEPS_DASH_TOKEN": "s3cret"}):
             self.assertEqual(dashboard.dash.test_client().post("/silos/verificar").status_code, 403)
