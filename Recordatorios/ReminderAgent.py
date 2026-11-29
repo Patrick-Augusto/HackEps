@@ -1,7 +1,7 @@
 import copy
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from asr import es_ruido
 
@@ -24,6 +24,12 @@ def now_spain():
     """Spanish wall-clock time. SDD §7.2: the demo laptop runs in Europe/Madrid, and this is the
     same clock app.py injects into the prompt, so there is exactly one notion of "now"."""
     return datetime.now()
+
+
+# Preguntas del otro agente (granjas, pienso, pedidos) que llegan aquí; "recuérdame hacer un pedido" sí es nuestro.
+OTRO_AGENTE = re.compile(r"\b(granja|granjas|pienso|silo|silos|lote|lotes|pedido|pedidos|cerdos|animales)\b")
+PROPIO = re.compile(r"recuerd|recordatorio|alarma|avisa|despierta|aviso")
+MARGEN_S = 120  # el reloj trabaja por minutos: "en 30 segundos" ya habría pasado al confirmar
 
 
 def plain_text(value):
@@ -187,6 +193,17 @@ class ReminderAgent:
             self.set_message("Saliendo de recordatorios.", "Hasta luego.")
             return
 
+        said = plain_text(self.userMessageText)
+        if OTRO_AGENTE.search(said) and not PROPIO.search(said) and proposed not in ("REM_INFO_LIST", "REM_CANCEL"):
+            # Caso real 29/11 10:16: preguntas de granjas aquí acababan validando un recordatorio viejo.
+            parms["Reminder"] = self.normalize_reminder(prev_parms.get("Reminder"))
+            parms["Estado"] = prev_parms.get("Estado") if prev_parms.get("Estado") in self.VALID_STATES else "REM_WAITING_REQUEST"
+            parms["Validado"] = prev_parms.get("Validado") or "No"
+            self._descartar_si_paso(parms)
+            self.set_message("Eso es de Pedido de pienso. Di «salir» y elige Pedido de pienso.",
+                             "Eso es de pedido de pienso. Di salir.")
+            return
+
         if proposed in ("REM_INFO_LIST", "REM_CANCEL"):
             # Listing/cancelling must not touch the reminder being captured; only the target id comes from the LLM.
             parms["Reminder"] = dict(self.normalize_reminder(prev_parms.get("Reminder")), ReminderId=reminder["ReminderId"])
@@ -195,6 +212,16 @@ class ReminderAgent:
         # SDD §5.4: the confirmed snapshot IS prevState. On "sí" we create what the user saw,
         # not the LLM's re-emission (it may drift); new data in the message means a new summary.
         prev_reminder = self.normalize_reminder(prev_parms.get("Reminder"))
+        viejo = self._momento(prev_reminder)
+        if viejo is not None and viejo <= now_spain() and \
+                (reminder["Fecha"], reminder["Hora"]) == (prev_reminder["Fecha"], prev_reminder["Hora"]):
+            # La hora del recordatorio en curso ya pasó y el usuario no dio otra: se descarta una vez,
+            # en vez de repetir "ya ha pasado" a cada frase (caso real 29/11 10:15-10:18).
+            parms["Reminder"] = self.normalize_reminder({})
+            parms["Estado"] = "REM_WAITING_REQUEST"
+            self.set_message("El recordatorio de las {} ya pasó y lo he descartado. ¿Qué quieres hacer?".format(
+                viejo.strftime("%H:%M")), "Ese recordatorio ya pasó. ¿Qué quieres hacer?")
+            return
         confirming = prev_parms.get("Estado") == "REM_CONFIRM" and prev_parms.get("Validado") == "Si"
         if confirming:
             said = plain_text(self.userMessageText)
@@ -215,6 +242,13 @@ class ReminderAgent:
                 self.set_message("Vale. ¿Qué quieres cambiar? Fecha, hora, texto o tono.", "¿Qué quieres cambiar?")
                 return
 
+        momento = self._momento(reminder)
+        ahora = now_spain()
+        if momento is not None and ahora - timedelta(seconds=60) < momento < ahora + timedelta(seconds=MARGEN_S):
+            # "En 30 segundos": el reloj avisa por minutos y hay que confirmar; se mueve al primer minuto seguro.
+            seguro = (ahora + timedelta(seconds=MARGEN_S)).replace(second=0, microsecond=0) + timedelta(minutes=1)
+            reminder["Fecha"], reminder["Hora"] = seguro.strftime("%d-%m-%Y"), seguro.strftime("%H:%M")
+            parms["Reminder"] = reminder
         validation = self.validateReminder(reminder)
         has_data = bool(reminder["Fecha"] or reminder["Hora"] or reminder["Texto"])
 
@@ -227,6 +261,20 @@ class ReminderAgent:
         parms["Estado"] = "REM_CONFIRM"
         parms["Validado"] = "Si"
         self.set_message(self.summary(reminder, validation["moment"]), "¿Lo creo? Di sí o no.")
+
+    def _momento(self, reminder):
+        """Instante del recordatorio o None si falta o no se entiende la fecha/hora."""
+        day = parse_with(reminder.get("Fecha"), DATE_FORMATS) if reminder.get("Fecha") else None
+        clock = parse_with(reminder.get("Hora"), TIME_FORMATS) if reminder.get("Hora") else None
+        if day is None or clock is None:
+            return None
+        return day.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+
+    def _descartar_si_paso(self, parms):
+        momento = self._momento(parms["Reminder"])
+        if momento is not None and momento <= now_spain():
+            parms["Reminder"] = self.normalize_reminder({})
+            parms["Estado"], parms["Validado"] = "REM_WAITING_REQUEST", "No"
 
     def same_reminder(self, a, b):
         """Same instant/text/tone, tolerant to format drift ("9:00" vs "09:00")."""
