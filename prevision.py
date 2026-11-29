@@ -121,7 +121,7 @@ def ultimos_puntos(granja, db=None):
     Un silo de capacidad 0 no guarda pienso (el panel no le admite nivel): fuera, o dejaria la granja "sin datos"."""
     return _rows("SELECT s.silo, s.capacidad, n.ts, n.kg FROM silos s LEFT JOIN silo_nivel n ON n.rowid = "
                  "(SELECT rowid FROM silo_nivel WHERE granja = s.granja AND silo = s.silo AND origen = 'manual' "
-                 "ORDER BY ts DESC LIMIT 1) WHERE s.granja = ? AND s.capacidad > 0 ORDER BY s.silo", (granja,), db)
+                 "ORDER BY ts DESC, rowid DESC LIMIT 1) WHERE s.granja = ? AND s.capacidad > 0 ORDER BY s.silo", (granja,), db)
 
 
 def brain_snapshot(db=None):
@@ -221,15 +221,20 @@ TEXTO_MAX = 120  # Recordatorios/ReminderAgent.MAX_TEXT_LENGTH: lo que cabe en l
 MARCA_BOOT = "BOOT confirma"  # el reloj reconoce la alarma de pre-orden por esta marca (watch_network.cpp)
 
 
-def _texto(nombre, dias, lineas):
-    """'El Encinar: sin pienso en 1 día. Pedido: 5000 kg CC-21 silo 5. BOOT confirma, PWR rechaza.' (<= 120).
-    Varios silos de un pienso: 'silos 2+3'. Solo se recorta el nombre: el resumen es lo que el granjero confirma."""
+def resumen(lineas):
+    """'5000 kg CC-21 silo 5' (varios silos de un pienso: 'silos 2+3'; varias lineas separadas por coma)."""
     partes = []
     for l in lineas:
         silos = [str(lp["Silo"]) for lp in l.get("LineasPienso") or []]
         kg = sum(float(lp["Kilos"]) for lp in l.get("LineasPienso") or [])
         partes.append("%s kg %s silo%s %s" % (fmt_kg(kg), l["Pienso"], "s" if len(silos) > 1 else "", "+".join(silos)))
-    resto = ": sin pienso en %s. Pedido: %s. %s, PWR rechaza." % (dias_txt(dias), ", ".join(partes), MARCA_BOOT)
+    return ", ".join(partes)
+
+
+def _texto(nombre, dias, lineas):
+    """'El Encinar: sin pienso en 1 día. Pedido: 5000 kg CC-21 silo 5. BOOT confirma, PWR rechaza.' (<= 120).
+    Varios silos de un pienso: 'silos 2+3'. Solo se recorta el nombre: el resumen es lo que el granjero confirma."""
+    resto = ": sin pienso en %s. Pedido: %s. %s, PWR rechaza." % (dias_txt(dias), resumen(lineas), MARCA_BOOT)
     return (nombre or "")[:max(0, TEXTO_MAX - len(resto))] + resto
 
 
@@ -241,13 +246,14 @@ def _sql(db, sql, args=()):
     return cur
 
 
-def verificar(ahora, brain_api, db, quiet=None):
+def verificar(ahora, brain_api, db, quiet=None, solo_granja=None, forzar_ventana=False):
     """Job de alerta (§7): por granja elegible con nivel, calcula estoque/dias/plazo; fuera de 08-21 (Madrid),
     con pedido en camino (I9) o con fila en alerta(dia, granja) no alerta. Si debe_alertar: pre-orden
     reserva alerta (I7) ANTES de tocar pre-ordenes, pre-orden (reusa la pendiente si aun valida), create_reminder;
     error claro (o timeout que list_reminders confirma) -> borra la reserva; timeout sin confirmar -> la deja.
     brain_api: {"create_reminder", "list_reminders"} (app.py); quiet(): espera la ventana de silencio antes
     de Brain (el colector; "Verificar ahora" no la pasa). PREVISION_OFF=1 lo apaga.
+    solo_granja: solo esa granja; forzar_ventana: ignora 08-21 (los dos solo para disparar_prueba, §9).
     Devuelve [{"granja", "nombre", "estado", "motivo", "dias_hasta_vacio", "plazo", "preorden_id", "reminder_id"}].
     Nunca crea pedidos."""
     if os.environ.get("PREVISION_OFF") == "1":
@@ -255,6 +261,8 @@ def verificar(ahora, brain_api, db, quiet=None):
     dia = ahora.strftime("%Y-%m-%d")
     snap, out = brain_snapshot(db), []
     for g in granjas(db, hoy=ahora.date()):
+        if solo_granja is not None and g["granja"] != solo_granja:
+            continue
         r = {"granja": g["granja"], "nombre": g["nombre"], "estado": "ok", "motivo": None, "dias_hasta_vacio": None,
              "plazo": None, "preorden_id": None, "reminder_id": None}
         out.append(r)
@@ -276,7 +284,7 @@ def verificar(ahora, brain_api, db, quiet=None):
             if not debe_alertar(dias, plazo):
                 continue
             r["estado"] = "alerta"
-            if not HORARIO[0] <= ahora.hour < HORARIO[1]:
+            if not forzar_ventana and not HORARIO[0] <= ahora.hour < HORARIO[1]:
                 r["motivo"] = "fuera de horario"
                 continue
             if en_transito(g["granja"], entregas, ahora, db):
@@ -325,6 +333,26 @@ def verificar(ahora, brain_api, db, quiet=None):
             log.warning("prevision: verificar fallo en la granja %s", g["granja"], exc_info=True)
             r.update(estado="error", motivo="error al calcular la previsión")
     return out
+
+
+def disparar_prueba(granja, ahora, brain_api, db):
+    """Boton "Enviar alerta de prueba" del panel (§9, demo): deja la granja con ~1 dia de pienso (puntos manuales
+    kg_dia * 1.0 repartidos por capacidad, nunca > capacidad), borra la fila alerta de hoy (override de I7 SOLO
+    aqui) y corre verificar para esa granja ignorando la ventana 08-21. I9 sigue bloqueando (estado "en camino").
+    Reusa la pre-orden pendiente si aun valida. Devuelve el resultado de verificar de esa granja, o None si la
+    granja no existe, no es elegible (motivo_no_elegible) o PREVISION_OFF=1. Nunca crea pedidos."""
+    g = next((f for f in granjas(db, hoy=ahora.date()) if f["granja"] == granja), None)
+    if g is None or motivo_no_elegible(g) or os.environ.get("PREVISION_OFF") == "1":
+        return None
+    kg_dia, puntos = consumo_diario(g), ultimos_puntos(granja, db)
+    cap_total = sum(float(p["capacidad"]) for p in puntos)
+    with sqlite3.connect(db, timeout=5) as con:  # sin silos con capacidad no escribe nada: verificar lo reporta
+        con.executemany("INSERT INTO silo_nivel (ts, granja, silo, kg, origen) VALUES (?,?,?,?, 'manual')",
+                        [(ahora.timestamp(), granja, p["silo"],
+                          min(float(p["capacidad"]), kg_dia * float(p["capacidad"]) / cap_total)) for p in puntos])
+        con.execute("DELETE FROM alerta WHERE dia = ? AND granja = ?", (ahora.strftime("%Y-%m-%d"), granja))
+    con.close()
+    return verificar(ahora, brain_api, db, solo_granja=granja, forzar_ventana=True)[0]
 
 
 def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
