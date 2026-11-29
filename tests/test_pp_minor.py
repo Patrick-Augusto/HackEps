@@ -30,6 +30,8 @@ class WordsToDigitsTest(unittest.TestCase):
         self.assertEqual(norm("treinta y cuatro"), "34")
         self.assertEqual(norm("ciento treinta y cuatro"), "134")
         self.assertEqual(norm("dos mil treinta y cuatro"), "2034")
+        self.assertEqual(norm("veinte y cinco mil"), "25000")
+        self.assertEqual(norm("mil y quinientos"), "1500")
 
 
 class ParseKilosFiniteTest(unittest.TestCase):

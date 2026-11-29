@@ -45,6 +45,15 @@ class ReminderMinorTest(unittest.TestCase):
         self.assertEqual(len(brain.created), 1)
         self.assertTrue(r["delete_conversation"])
 
+    def test_llm_down_keeps_state_and_asks_again(self):
+        brain = FakeReminderBrain()
+        state = turn(brain, None, "avisame", "REM_CAPTURE", fecha=self.fecha, hora="10:00", texto="Silo")["agent_state"]
+        agent = ReminderAgent({"user_text": "cambialo a las cinco", "previous_state": state}, brain)
+        agent.set_llm_response({})  # serve.py's fallback when the LLM call fails
+        agent.validateResponse()
+        self.assertEqual(agent.chatGPTResponse["ModelParms"], state["ModelParms"])
+        self.assertIn("No te he entendido", agent.chatGPTResponse["Message_text"])
+
     def test_salir_with_a_task_is_not_exit(self):
         r = turn(FakeReminderBrain(), None, "salir a correr mañana a las 7", "REM_CAPTURE",
                  fecha=self.fecha, hora="07:00", texto="salir a correr")
@@ -52,7 +61,7 @@ class ReminderMinorTest(unittest.TestCase):
         self.assertEqual(estado(r), "REM_CONFIRM")
 
     def test_exit_phrases(self):
-        for text in ("salir", "Salir.", "salir del recordatorio", "salir de recordatorios", "salir ya"):
+        for text in ("salir", "Salir.", "salir del recordatorio", "salir de recordatorios", "salir ya", "salir por favor", "salir, gracias"):
             r = turn(FakeReminderBrain(), None, text, "REM_CAPTURE")
             self.assertTrue(r["delete_conversation"], text)
 

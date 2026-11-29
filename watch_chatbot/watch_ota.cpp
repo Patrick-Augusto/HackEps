@@ -74,9 +74,7 @@ void otaLoop() {
     otaBegin();
   }
 #ifdef OTA_PASSWORD
-  if (WiFi.getSleep()) {
-    WiFi.setSleep(false);  // modem sleep delays mDNS / the upload invitation; network code re-enables it
-  }
+  // ponytail: modem sleep stays on (battery). If hostname uploads time out, upload by IP.
   ArduinoOTA.handle();
 #endif
 }

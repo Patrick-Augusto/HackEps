@@ -49,7 +49,8 @@ def words_to_digits(texto):
         elif tok == "mil":
             total += (actual or 1) * 1000
             actual, en_numero = 0, True
-        elif tok == "y" and en_numero and UNIDADES.get(toks[i - 1], 0) in range(30, 100, 10) and 1 <= UNIDADES.get(nxt, 0) <= 9:
+        elif tok == "y" and en_numero and ((UNIDADES.get(toks[i - 1], 0) in range(20, 100, 10) and 1 <= UNIDADES.get(nxt, 0) <= 9)
+                                             or (toks[i - 1] == "mil" and UNIDADES.get(nxt, 0) >= 100)):
             continue
         else:
             if en_numero:
