@@ -74,13 +74,14 @@ def calor(dias):
 
 
 def pedidos_reloj(granja=None, db=None):
-    """Pedidos creados desde el reloj, del log de turnos (Brain no permite listarlos). Mas recientes primero."""
+    """Pedidos creados desde el reloj, del log de turnos (Brain no permite listarlos). Mas recientes primero.
+    Solo turnos finales (delete_conversation=1): el fallo parcial deja la conversacion abierta y repetiria ids."""
     out = []
-    for t in _rows("SELECT ts, reply, state_json FROM turns WHERE state_json LIKE '%\"Creados\"%' ORDER BY ts DESC", db=db):
+    for t in _rows("SELECT ts, reply, state_json FROM turns WHERE delete_conversation = 1 AND state_json LIKE '%\"Creados\"%' ORDER BY ts DESC", db=db):
         parms = (json.loads(t["state_json"] or "{}") or {}).get("ModelParms") or {}
         creados = parms.get("Creados") or []
-        if not creados or not t["reply"] or "cread" not in t["reply"].lower():
-            continue  # reintento tras fallo parcial: aun no anunciado
+        if not creados or not t["reply"]:
+            continue
         pedido = parms.get("Pedido") or [{}]
         g = (pedido[0] or {}).get("Granja", "-")
         if granja and g != granja:
