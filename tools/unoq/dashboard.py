@@ -1,8 +1,11 @@
-"""Read-only monitoring page for the UNO Q server: activity, conversations, orders, Brain data, logs.
+"""Monitoring page for the UNO Q server: activity, conversations, orders, Brain data, silos, logs.
 
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
+The only write is POST /silos/nivel (a manual silo level, docs/SDD_PREVISION.md §9), gated by $DASH_TOKEN.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
 """
+import hmac
+import math
 import os
 import sqlite3
 import subprocess
@@ -10,10 +13,11 @@ import sys
 import time
 from datetime import datetime
 
-from flask import Flask, render_template_string, request
+from flask import Flask, abort, redirect, render_template_string, request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import insights  # noqa: E402
+import prevision  # noqa: E402
 
 DB = os.environ.get("HACKEPS_DB", os.path.expanduser("~/hackeps-data/hackeps.db"))
 PORT = int(os.environ.get("DASH_PORT", "8080"))
@@ -66,6 +70,51 @@ def farms_view():
     out = insights.granjas(DB)
     peak = max([r["info"]["kg_animal"] for r in out if r["info"] and "kg_animal" in r["info"]] or [1])
     return out, peak
+
+
+def token_ok(value):
+    """Fail closed: without DASH_TOKEN in the environment no token is valid."""
+    expected = os.environ.get("DASH_TOKEN", "")
+    return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
+
+
+def motivo_no_elegible(f):
+    """D5: only fattening farms with a single active lot have a usable kg/day."""
+    i = f["info"]
+    if f["tipo"] != "ENGORDE":
+        return "no elegible: %s" % (f["tipo"] or "tipo desconocido").lower()
+    if not i:
+        return "no elegible: sin lote activo"
+    if len(i["lotes"]) > 1:
+        return "no elegible: varios lotes"
+    if not i.get("kg_dia"):
+        return "no elegible: sin consumo en Brain"
+    return None
+
+
+def silos_view(ahora=None):
+    ahora = ahora or datetime.now()
+    out = []
+    for f in insights.granjas(DB):
+        g = dict(granja=f["granja"], nombre=f["nombre"], motivo=motivo_no_elegible(f), silos=[])
+        out.append(g)
+        if g["motivo"]:
+            g["estado"] = "no elegible"
+            continue
+        kg_dia = prevision.consumo_diario(f)
+        puntos = prevision.ultimos_puntos(f["granja"], DB)
+        if not puntos:
+            g.update(estado="sin datos", motivo="sin datos: Brain no tiene silos para esta granja")
+            continue
+        estoque = prevision.estoque_hoy(puntos, prevision.entregas_reloj(f["granja"], DB), kg_dia, ahora)
+        g.update(kg_dia=kg_dia, plazo=prevision.plazo_entrega(ahora),
+                 silos=[dict(p, estimado=estoque[p["silo"]]) for p in puntos])
+        if any(v is None for v in estoque.values()):
+            g["estado"] = "sin datos"
+            continue
+        g["dias"] = prevision.dias_hasta_vacio(sum(estoque.values()), kg_dia)
+        g["estado"] = "alerta" if prevision.debe_alertar(g["dias"], g["plazo"]) else "ok"
+    return out
 
 
 def activity(hours=24):
@@ -128,6 +177,10 @@ def index():
     elif tab == "granjas":
         ctx["farms"], ctx["peak_kg"] = farms_view()
         ctx["fecha_corta"] = insights.fecha_corta
+    elif tab == "silos":
+        ctx["silos"] = silos_view()
+        # The hidden token only reaches pages opened with ?token=<DASH_TOKEN>; anyone else on the Wi-Fi sees read-only.
+        ctx["token"] = os.environ["DASH_TOKEN"] if token_ok(request.args.get("token")) else None
     elif tab == "brain":
         ctx["program"] = rows("""SELECT p.*, f.nombre, f.tipo, f.vigente FROM program p LEFT JOIN farms f USING (granja)
                                  ORDER BY p.granja, CAST(COALESCE(p.etapa, p.silo) AS INT)""")
@@ -136,6 +189,27 @@ def index():
         ctx["q"] = request.args.get("q", "")
         ctx["logs"] = journal(int(request.args.get("n", "300")), ctx["q"])
     return render_template_string(PAGE, **ctx)
+
+
+@dash.route("/silos/nivel", methods=["POST"])
+def silo_nivel():
+    """Stores a manual level point. Never echoes the input back."""
+    form = request.form
+    if not token_ok(form.get("token")):
+        abort(403)
+    silo = rows("SELECT capacidad FROM silos WHERE granja = ? AND silo = ?", (form.get("granja", ""), form.get("silo", "")))
+    try:
+        kg = float(form.get("kg", ""))
+    except ValueError:
+        kg = math.nan
+    if not silo or not 0 <= kg <= float(silo[0]["capacidad"] or 0):  # nan/inf fail the comparison
+        return "Nivel no guardado: el silo no existe o los kg no están entre 0 y su capacidad.", 400
+    con = sqlite3.connect(DB, timeout=5)
+    with con:
+        con.execute("INSERT INTO silo_nivel (ts, granja, silo, kg, origen) VALUES (?,?,?,?, 'manual')",
+                    (time.time(), form["granja"], form["silo"], kg))
+    con.close()
+    return redirect("/?tab=silos&token=" + os.environ["DASH_TOKEN"], 303)
 
 
 PAGE = """<!doctype html>
@@ -178,13 +252,17 @@ svg text { fill:var(--dust); font:12px "Barlow Semi Condensed", sans-serif; }
 .msg .who { color:var(--dust); font-size:13px; display:block; }
 .user { color:var(--chalk); } .bot { color:#cfcbbf; }
 pre { font:13px/1.5 ui-monospace, Menlo, monospace; white-space:pre-wrap; word-break:break-word; margin:0; }
-form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); border:1px solid var(--line); padding:6px 10px; font:inherit; }
+form { margin:0 0 12px; } input, button { background:var(--soil); color:var(--chalk); border:1px solid var(--line); padding:6px 10px; font:inherit; }
 .scroll { overflow-x:auto; }
+td form { display:flex; gap:6px; margin:0; } td form input { width:7.5em; padding:3px 8px; }
+button { cursor:pointer; padding:3px 12px; font-weight:600; } button:hover { border-color:var(--field); }
+.farm h2 { margin-bottom:2px; } .estado { font-size:15px; font-weight:600; margin-left:10px; }
+.estado.alerta { color:var(--oxide); } .estado.ok { color:var(--field); } .estado.sin { color:var(--straw); }
 @media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } .tile { padding-right:16px; margin-right:16px; } }
 </style></head><body>
 <header>
   <h1>raton4</h1>
-  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('brain','Datos Brain'),('logs','Logs')] %}
+  <nav>{% for t, label in [('resumen','Resumen'),('conversaciones','Conversaciones'),('pedidos','Pedidos'),('granjas','Granjas'),('silos','Silos'),('brain','Datos Brain'),('logs','Logs')] %}
     <a href="?tab={{t}}" {% if tab == t %}aria-current="page"{% endif %}>{{label}}</a>{% endfor %}</nav>
   <div class="health">Brain snapshot:
     {% if last_run %}<span class="{{ 'ok' if last_run.ok else 'bad' }}">{{ 'ok' if last_run.ok else 'falló' }}</span> {{ hhmm(last_run.ts) }}
@@ -270,6 +348,36 @@ form { margin:0 0 12px; } input { background:var(--soil); color:var(--chalk); bo
       <td>{% for a in f.avisos %}<span class="{{ 'bad' if 'Calor' in a or 'vigente' in a else '' }}" style="{{ '' if 'Calor' in a or 'vigente' in a else 'color:var(--straw)' }}">{{ a }}</span><br>{% else %}<span class="muted">-</span>{% endfor %}</td>
     </tr>{% else %}<tr><td colspan="9" class="muted">Sin snapshot de Brain todavía.</td></tr>{% endfor %}
   </table></div>
+
+{% elif tab == 'silos' %}
+  {% macro kg(x) %}{{ '{:,.0f}'.format(x).replace(',', '.') }}{% endmacro %}
+  <p class="legend">Nivel estimado = último nivel guardado + entregas de pedidos del reloj − consumo medio del lote, repartido por capacidad.
+    {% if not token %}<br>Solo lectura: abre esta pestaña con <code>?tab=silos&amp;token=…</code> (DASH_TOKEN) para guardar niveles.{% endif %}</p>
+  {% for g in silos if not g.motivo or g.silos %}<section class="farm">
+    <h2>{{ g.granja }} {{ g.nombre }}<span class="estado {{ g.estado.split()[0] }}">{{ g.estado }}</span></h2>
+    <p class="legend"><span>{{ '%.1f'|format(g.kg_dia)|replace('.', ',') }} kg/día</span>
+      <span>{% if g.dias is defined %}vacío en {{ '%.1f'|format(g.dias)|replace('.', ',') }} días{% else %}falta el nivel de algún silo{% endif %}</span>
+      <span>entrega en {{ g.plazo }} {{ 'día' if g.plazo == 1 else 'días' }}</span></p>
+    <div class="scroll"><table>
+      <tr><th>Silo</th><th class="num">Capacidad</th><th>Estimado hoy</th><th>Último nivel guardado</th><th>Nuevo nivel (kg)</th></tr>
+      {% for s in g.silos %}<tr>
+        <td>{{ s.silo }}</td><td class="num">{{ kg(s.capacidad or 0) }}</td>
+        <td>{% if s.estimado is not none %}<svg width="90" height="10" role="img" aria-label="{{ '%.0f'|format(100 * s.estimado / (s.capacidad or 1)) }}% lleno">
+            <rect width="90" height="10" rx="3" fill="#2a2620"/><rect width="{{ [90 * s.estimado / (s.capacidad or 1), 90]|min }}" height="10" rx="3" fill="{{ '#e2553b' if g.estado == 'alerta' else '#8cc63f' }}"/></svg>
+            {{ kg(s.estimado) }} kg{% else %}<span class="muted">sin datos</span>{% endif %}</td>
+        <td>{% if s.ts %}{{ kg(s.kg) }} kg <span class="muted">{{ hhmm(s.ts)[:11] }}</span>{% else %}<span class="muted">nunca</span>{% endif %}</td>
+        <td>{% if token %}<form method="post" action="/silos/nivel">
+            <input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="granja" value="{{ g.granja }}"><input type="hidden" name="silo" value="{{ s.silo }}">
+            <input type="number" name="kg" min="0" max="{{ s.capacidad or 0 }}" step="any" required aria-label="Nuevo nivel del silo {{ s.silo }} de {{ g.nombre }}, en kg">
+            <button>Guardar</button></form>{% else %}<span class="muted">-</span>{% endif %}</td>
+      </tr>{% endfor %}
+    </table></div></section>
+  {% endfor %}
+  {% set fuera = silos|selectattr('motivo')|rejectattr('silos')|list %}
+  {% if fuera %}<h2>Fuera de la previsión</h2>
+  <table><tr><th>Granja</th><th>Motivo</th></tr>
+    {% for g in fuera %}<tr><td>{{ g.granja }} {{ g.nombre }}</td><td class="muted">{{ g.motivo }}</td></tr>{% endfor %}</table>{% endif %}
+  {% if not silos %}<p class="muted">Sin snapshot de Brain todavía.</p>{% endif %}
 
 {% elif tab == 'brain' %}
   <h2>Programa de pienso: prevista frente a real</h2>
