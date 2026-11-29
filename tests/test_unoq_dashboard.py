@@ -136,14 +136,18 @@ class SilosTest(unittest.TestCase):
     def post(self, **form):
         return self.client.post("/silos/nivel", data=dict({"token": "s3cret", "granja": "0001", "silo": "1"}, **form))
 
+    def login(self, token="s3cret", client=None):
+        return (client or self.client).post("/silos/login", data={"token": token})
+
     def test_post_with_token_writes_point_and_tab_shows_level(self):
-        page = self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True)
+        self.login()
+        page = self.client.get("/?tab=silos").get_data(as_text=True)
         self.assertIn("sin datos", page)  # no manual point yet
         r = self.post(kg="3000")
-        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos&token=s3cret"))
+        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos"))
         self.assertEqual(self.puntos(), [("0001", "1", 3000.0, "manual")])
         self.post(silo="2", kg="1500")
-        page = self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True)
+        page = self.client.get("/?tab=silos").get_data(as_text=True)
         self.assertIn("3.000 kg", page)
         self.assertIn("1.500 kg", page)
         self.assertIn("no elegible: madres", page)
@@ -167,12 +171,66 @@ class SilosTest(unittest.TestCase):
             self.assertFalse(any(v in body for v in form.values() if len(v) > 2), form)
         self.assertEqual(self.puntos(), [])
 
-    def test_token_only_rendered_to_token_holders(self):
+    def test_cookie_login_and_token_never_in_body_or_location(self):
         page = self.client.get("/?tab=silos").get_data(as_text=True)
-        self.assertNotIn("s3cret", page)
-        self.assertNotIn("<form method=\"post\"", page)
-        self.assertIn('name="token" value="s3cret"', self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True))
-        self.assertNotIn("s3cret", self.client.get("/?tab=silos&token=wrong").get_data(as_text=True))
+        self.assertIn('action="/silos/login"', page)  # read-only: only the login form
+        self.assertIn('type="password" name="token"', page)
+        self.assertNotIn('action="/silos/nivel"', page)
+        self.assertIn('<meta name="referrer" content="no-referrer">', page)
+        self.assertNotIn('action="/silos/nivel"', self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True))
+        r = self.login()
+        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos"))
+        cookie = r.headers["Set-Cookie"]
+        for attr in ("dash_token=", "HttpOnly", "SameSite=Strict", "Path=/"):
+            self.assertIn(attr, cookie)
+        page = self.client.get("/?tab=silos").get_data(as_text=True)
+        self.assertIn('action="/silos/nivel"', page)
+        self.assertIn('action="/silos/verificar"', page)
+        self.assertNotIn('action="/silos/login"', page)
+        responses = [r, self.post(kg="100"), self.client.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"})]
+        responses += [self.client.get("/?tab=" + t) for t in ("resumen", "silos", "granjas", "brain", "logs")]
+        for resp in responses:
+            self.assertNotIn("s3cret", resp.get_data(as_text=True))
+            self.assertNotIn("s3cret", resp.headers.get("Location", ""))
+        self.assertEqual(len(self.puntos()), 2)  # cookie alone authenticates the second POST
+
+    def test_wrong_login_and_cookieless_or_cross_origin_posts_are_403(self):
+        for token in ("", "nope", "s3creté"):
+            r = self.login(token)
+            self.assertEqual(r.status_code, 403, token)
+            self.assertNotIn("Set-Cookie", r.headers)
+        anon = dashboard.dash.test_client()
+        self.assertEqual(anon.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}).status_code, 403)
+        self.assertEqual(anon.post("/silos/nivel?token=s3cret", data={"granja": "0001", "silo": "1", "kg": "1"}).status_code, 403)
+        with mock.patch("prevision.verificar") as verificar:
+            self.assertEqual(anon.post("/silos/verificar").status_code, 403)
+            self.assertEqual(anon.post("/silos/verificar?token=s3cret").status_code, 403)
+        verificar.assert_not_called()
+        self.login(client=anon)
+        evil = {"Origin": "http://evil.example"}
+        self.assertEqual(anon.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}, headers=evil).status_code, 403)
+        self.assertEqual(anon.post("/silos/login", data={"token": "s3cret"}, headers=evil).status_code, 403)
+        ok = anon.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}, headers={"Origin": "http://localhost"})
+        self.assertEqual(ok.status_code, 303)
+        self.assertEqual(len(self.puntos()), 1)
+        with mock.patch.dict(os.environ, {"DASH_TOKEN": ""}):  # unset -> fail closed, even with the old cookie
+            self.assertEqual(self.login("").status_code, 403)
+            self.assertEqual(anon.post("/silos/nivel", data={"granja": "0001", "silo": "1", "kg": "1"}).status_code, 403)
+
+    def test_logs_tab_never_shows_the_token(self):
+        line = '2026-11-29T10:00:00 raton4 python[1]: 10.0.0.7 - - "GET /?tab=silos&token=s3cret HTTP/1.1" 200 -'
+        run = mock.Mock(return_value=mock.Mock(stdout=line + "\n"))
+        with mock.patch.object(dashboard.subprocess, "run", run):
+            for q in ("", "s3cret", "s3c"):
+                body = self.client.get("/?tab=logs&q=" + q).get_data(as_text=True)
+                self.assertNotIn("s3cret", body.replace('value="s3cret"', ""), q)  # the echoed filter box aside
+            body = self.client.get("/?tab=logs").get_data(as_text=True)
+        self.assertIn("token=[DASH_TOKEN]", body)
+        with mock.patch.object(dashboard.subprocess, "run", side_effect=OSError("/secret/path")):
+            body = self.client.get("/?tab=logs").get_data(as_text=True)
+        self.assertIn("journalctl falló", body)
+        self.assertNotIn("/secret/path", body)
+        self.assertEqual(dashboard.logging.getLogger("werkzeug").level, dashboard.logging.WARNING)
 
     def test_tab_renders_with_empty_db(self):
         with mock.patch.object(dashboard, "DB", os.path.join(tempfile.mkdtemp(), "vacia.db")):
@@ -205,12 +263,13 @@ class VerificarAhoraTest(unittest.TestCase):
 
     def test_click_sends_one_reminder_per_day_and_lists_render(self):
         r = self.click()
-        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos&token=s3cret"))
+        self.assertEqual((r.status_code, r.headers["Location"]), (303, "/?tab=silos"))
         (c,) = self.brain.creados
         self.assertEqual(c["metadata"]["tipo"], "prevision")
         self.click()
         self.assertEqual(len(self.brain.creados), 1)  # I7: second click the same day sends nothing
-        page = self.client.get("/?tab=silos&token=s3cret").get_data(as_text=True)
+        self.client.post("/silos/login", data={"token": "s3cret"})
+        page = self.client.get("/?tab=silos").get_data(as_text=True)
         self.assertIn("Última verificación", page)
         self.assertIn("ya avisada hoy", page)  # the last click's result
         self.assertIn("5.000", page)   # pre-order kilos
@@ -219,7 +278,34 @@ class VerificarAhoraTest(unittest.TestCase):
         self.assertIn("2026-11-29", page)  # alert row
         self.assertIn("r1", page)
         self.assertIn('action="/silos/verificar"', page)
-        self.assertNotIn('action="/silos/verificar"', self.client.get("/?tab=silos").get_data(as_text=True))
+        self.assertNotIn('action="/silos/verificar"', dashboard.dash.test_client().get("/?tab=silos").get_data(as_text=True))
+
+    def test_panel_shows_en_camino_like_verificar_and_no_raw_error(self):
+        from tests.test_prevision import FakeReminders
+        with sqlite3.connect(self.db) as con:  # accepted pre-order arriving tomorrow: I9
+            con.execute("INSERT INTO preorden (ts, granja, lineas, kilos, fecha_entrega, estado) "
+                        "VALUES (1, '0001', '[]', 5000, '20261130', 'aceptada')")
+        con.close()
+        with mock.patch.object(dashboard, "brain_api", FakeReminders("error").api):
+            self.click()
+        (r,) = [x for x in dashboard.ULTIMA["res"] if x["granja"] == "0001"]
+        (g,) = [x for x in dashboard.silos_view(self.ahora) if x["granja"] == "0001"]
+        self.assertEqual((g["estado"], g["motivo"]), (r["estado"], r["motivo"]))
+        self.assertEqual(g["estado"], "en camino")
+        page = self.client.get("/?tab=silos").get_data(as_text=True)
+        self.assertIn("hay un pedido en camino", page)
+        self.q_delete_aceptada()
+        with mock.patch.object(dashboard, "brain_api", FakeReminders("error").api), self.assertLogs("prevision") as logs:
+            self.click()
+        self.assertIn("FakeHTTPError", "\n".join(logs.output))  # the detail stays in the log
+        page = self.client.get("/?tab=silos").get_data(as_text=True)
+        self.assertIn("Brain falló", page)
+        self.assertNotIn("FakeHTTPError", page)
+
+    def q_delete_aceptada(self):
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM preorden WHERE estado = 'aceptada'")
+        con.close()
 
     def test_token_required_and_job_not_run(self):
         with mock.patch("prevision.verificar") as verificar:

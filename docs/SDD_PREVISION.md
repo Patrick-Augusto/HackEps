@@ -165,26 +165,31 @@ Para cada granja elegível (D5) com dados de nível:
 1. calcula estoque, dias até vazio, prazo;
 2. **não alerta** se: fora da janela **08:00–21:00** (Madrid); há pedido a caminho (I9); ou já existe linha em `alerta(dia, granja)`;
 3. se `debe_alertar`:
-   - monta a pré-ordem; se `None`, registra o motivo e **não** manda recordatorio;
+   - monta a pré-ordem (só leitura); se `None`, registra o motivo e **não** manda recordatorio;
+   - **reserva** `alerta(dia, granja)` com `reminder_id` NULL **antes de tocar nas pré-ordens** (transação curta; se a
+     UNIQUE falhar, outro processo já alertou → para sem caducar nem criar pré-ordem);
    - **reusa** a pré-ordem `pendiente` da granja se ainda valida; senão marca a antiga `caducada` e grava uma nova;
-   - **reserva** `alerta(dia, granja)` com `reminder_id` NULL (transação curta; se a UNIQUE falhar, outro processo já alertou → para);
+     grava o `preorden_id` na reserva;
    - no coletor, chama `wait_for_quiet(con)` de novo logo antes do Brain;
    - `create_reminder(texto, scheduled_at, "tono2", metadata={"tipo": "prevision", "preorden": id})` com
      `scheduled_at = (agora + 2 min).strftime("%Y-%m-%d %H:%M")`, hora local de Madrid, sem fuso (mesmo formato do
      `ReminderAgent`); texto com no máximo **120 caracteres**; nome da granja de `farms.nombre`;
    - sucesso → preenche `reminder_id`. Erro HTTP claro → apaga a reserva (tenta no próximo ciclo).
-     **Timeout** → antes de reenviar, procura em `list_reminders` um com `metadata.preorden == id`; se existir, só preenche.
+     **Timeout** → procura em `list_reminders` um com `metadata.preorden == id`; se existir, só preenche; se a lista
+     confirma que não está, apaga a reserva; se a lista também falha, **a reserva fica** (`reminder_id` NULL) e não se
+     reenvia no mesmo dia (melhor nenhum duplicado que um reenvio).
+   - o motivo no resultado é genérico ("Brain falló" / "Brain no respondió a tiempo"); o detalhe do erro vai só ao log.
 
 Texto do recordatorio (cabe na tela, sem jargão):
 `"{Nombre}: te quedarás sin pienso en {N} días. Abre «Pedido de pienso», ya está preparado."`
 
 Falha do Brain no `create_reminder`: a pré-ordem fica `pendiente` (o agente ainda oferece) e a reserva é apagada
-→ tenta de novo no próximo ciclo, **sem** criar outra pré-ordem. Nunca derruba o coletor.
+→ tenta de novo no próximo ciclo, **sem** criar outra pré-ordem (exceto timeout não confirmado: ver acima). Nunca derruba o coletor.
 
 ## 8. Agente PedidoPienso (oferta)
 
 Nova chave injetada pelo `serve.py` na Brain API (fakes nos testes). **Contrato congelado no P0:**
-`preorden_pendiente() -> {"id", "granja", "nombre", "lineas", "kilos", "dias_hasta_vacio"} | None` (a mais urgente)
+e `preorden_marcar(id, estado, pedido_id=None, granja=None)` (só muda uma `pendiente`, e da granja quando vem: o `PreordenId` vem do cliente).
 e `preorden_marcar(id, estado, pedido_id=None)`.
 
 **Ordem dentro de `_validate_response`:** a oferta vem **depois** das checagens de ruído (`asr`), saída e outro
@@ -210,7 +215,14 @@ nível estimado hoje, último ponto (quando/quanto), campo "Nuevo nivel (kg)" + 
 `manual`); por granja: dias até vazio, prazo, estado (ok / alerta / sem dados / no elegível + motivo);
 botão **"Verificar ahora"**; lista das últimas pré-ordens e alertas. Valida: kg numérico, 0 ≤ kg ≤ capacidade.
 **Segurança:** o painel escuta em `0.0.0.0` e a "rede local" é o Wi-Fi da hackathon, compartilhado com outros times.
-Todo POST exige o token da variável `DASH_TOKEN` (campo oculto no formulário); sem ele → 403. Sem eco de entrada no HTML.
+Todo POST exige o token da variável `DASH_TOKEN`; sem ele → 403. O token **nunca vai numa URL** (o werkzeug loga a
+linha da requisição no journald e a aba "Logs" é pública no Wi-Fi): `POST /silos/login` (campo senha) confere com
+`hmac.compare_digest` (fail closed sem `DASH_TOKEN`) e grava o cookie `dash_token` HttpOnly, SameSite=Strict, Path=/;
+os POSTs aceitam esse cookie (nunca query string) e recusam `Origin` diferente do host. Sem o cookie, a aba mostra só
+leitura + o formulário de login. Defesa em profundidade: access log do werkzeug desligado, `referrer: no-referrer`,
+e a aba "Logs" troca o valor do token por `[DASH_TOKEN]` (linhas antigas). Sem eco de entrada no HTML.
+Estado da granja no painel = o de `verificar`: "en camino" (com o motivo) quando há pedido a caminho (I9,
+`prevision.en_transito`).
 
 **BI (`/granja/api/bi` + React):** campo `prevision` por granja `{kg_dia, estoque, dias_hasta_vacio,
 plazo, alerta, serie_14d: [{fecha, kg}], preorden: {kilos, pienso} | null, motivo}` (lista fechada, I8; sempre as
@@ -339,6 +351,11 @@ com uma linha no registro abaixo (data, passo, o quê, por quê). Abandonar a fe
 | 29/11 | P3 (§7) | `verificar` ganha `quiet=None` (o coletor passa `wait_for_quiet`; "Verificar ahora" não); resultado `{granja, nombre, estado, motivo, dias_hasta_vacio, plazo, preorden_id, reminder_id}` com estado `ok/alerta/en camino/sin datos/no elegible/error`; `insights.granjas(hoy=)` para `kg_dia` no dia de `ahora`; texto "en N día(s)" com N = piso dos dias (mín. 1) | Janela de silêncio injetável e testável; o P5b mostra o resultado |
 | 29/11 | P6 (§9) | `prevision` ganha a chave `motivo` (null com previsão; "sin datos" / "no elegible: …"); `preorden` do BI = `prevision.preorden` calculada só em alerta | O BI precisa dizer por que não há gráfico sem abrir outro campo; a pré-ordem mostrada é a mesma que o job prepararia |
 | 29/11 | P5b (§9) | `motivo_no_elegible` passa do `dashboard.py` para o `prevision.py` (o `granjero.py` não importa mais o painel); `preorden_pendiente(db, granja=None)` filtra por granja; o BI mostra a pré-ordem `pendiente` guardada e só calcula uma quando não há; o resultado do "Verificar ahora" fica em memória no painel (o histórico é a tabela `alerta`) | O BI e o relógio oferecem a mesma pré-ordem; regra D5 é de domínio, não do painel |
+| 29/11 | §9 | Login por cookie (`POST /silos/login`, HttpOnly + SameSite=Strict) no lugar de `?token=`; POSTs só por cookie + mesmo Origin; access log do werkzeug desligado, `no-referrer`, aba Logs mascara o token | Revisão de segurança: o token ia nas URLs → journald → aba Logs pública no Wi-Fi |
+| 29/11 | §8 | `preorden_marcar(db, id, estado, pedido_id=None, granja=None)` só muda pré-ordem `pendiente` (e da granja, quando vem); o agente passa a granja do pedido validado | `PreordenId` vem do estado público do `/agent`: não se confia no cliente |
+| 29/11 | P3 (§7) | A reserva `alerta(dia, granja)` vem antes de caducar/criar pré-ordens | Corrida coletor × painel: um recordatorio nunca aponta para pré-ordem que o outro processo acabou de caducar |
+| 29/11 | P3 (§7) | Timeout sem confirmação de `list_reminders` mantém a reserva (`reminder_id` NULL); só apaga se a lista confirma que não está | Preferir nenhum duplicado a um reenvio no mesmo dia |
+| 29/11 | §9 | Painel mostra "en camino" + motivo como `verificar` (`prevision.en_transito`, I9 num só lugar); erros do Brain/journalctl aparecem genéricos, detalhe só no log | Painel e job divergiam; `repr(error)` na página vazava detalhes |
 
 ## 13. Riscos
 

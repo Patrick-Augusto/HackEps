@@ -3,9 +3,12 @@
 Reads the SQLite written by serve.py (turns) and collector.py (Brain snapshot), and journald.
 The only writes are POST /silos/nivel (a manual silo level) and POST /silos/verificar ("Verificar ahora": runs the
 alert job, which may send one reminder per farm and day), docs/SDD_PREVISION.md §9, both gated by $DASH_TOKEN.
+The token never travels in a URL (werkzeug and journald log URLs, and the Logs tab is public on the Wi-Fi):
+POST /silos/login checks it once and sets an HttpOnly, SameSite=Strict cookie.
 Usage: .venv/bin/python tools/unoq/dashboard.py   ->  http://<board-ip>:8080
 """
 import hmac
+import logging
 import math
 import os
 import sqlite3
@@ -13,6 +16,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from flask import Flask, abort, redirect, render_template_string, request
 
@@ -28,6 +32,8 @@ CONVERSATION_GAP_S = 600
 LHR_URL_FILE = os.environ.get("LHR_URL_FILE", os.path.expanduser("~/hackeps-data/lhr_url.txt"))
 
 dash = Flask(__name__)
+logging.getLogger("werkzeug").setLevel(logging.WARNING)  # no access log: request lines never reach journald
+log = logging.getLogger(__name__)
 
 
 def rows(sql, args=()):
@@ -79,6 +85,17 @@ def token_ok(value):
     return bool(expected) and hmac.compare_digest(expected.encode(), (value or "").encode())
 
 
+def autorizado():
+    """Cookie from /silos/login (or the form field). Never the query string."""
+    return token_ok(request.cookies.get("dash_token")) or token_ok(request.form.get("token"))
+
+
+def mismo_origen():
+    """SameSite=Strict already stops cross-site POSTs; an Origin header that is not this host is rejected too."""
+    origin = request.headers.get("Origin")
+    return origin is None or urlsplit(origin).netloc == request.host
+
+
 def brain_api():
     """Reminder calls for "Verificar ahora". Lazy: app.py (and its LLM/Brain config) loads only on the click."""
     import app
@@ -103,7 +120,8 @@ def silos_view(ahora=None):
         if not puntos:
             g.update(estado="sin datos", motivo="sin datos: Brain no tiene silos para esta granja")
             continue
-        estoque = prevision.estoque_hoy(puntos, prevision.entregas_reloj(f["granja"], DB), kg_dia, ahora)
+        entregas = prevision.entregas_reloj(f["granja"], DB)
+        estoque = prevision.estoque_hoy(puntos, entregas, kg_dia, ahora)
         g.update(kg_dia=kg_dia, plazo=prevision.plazo_entrega(ahora),
                  silos=[dict(p, estimado=estoque[p["silo"]]) for p in puntos])
         if any(v is None for v in estoque.values()):
@@ -111,6 +129,8 @@ def silos_view(ahora=None):
             continue
         g["dias"] = prevision.dias_hasta_vacio(sum(estoque.values()), kg_dia)
         g["estado"] = "alerta" if prevision.debe_alertar(g["dias"], g["plazo"]) else "ok"
+        if g["estado"] == "alerta" and prevision.en_transito(f["granja"], entregas, ahora, DB):  # I9, as verificar
+            g.update(estado="en camino", motivo="hay un pedido en camino")
     return out
 
 
@@ -144,7 +164,11 @@ def journal(lines, query):
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.splitlines()
     except Exception as error:
-        out = ["journalctl failed: %r" % error]
+        log.warning("journalctl failed: %r", error)  # detail in the log, never on the page
+        out = ["journalctl falló"]
+    secret = os.environ.get("DASH_TOKEN")
+    if secret:  # journald lines from before the cookie login may still carry ?token=
+        out = [l.replace(secret, "[DASH_TOKEN]") for l in out]
     if query:
         out = [l for l in out if query.lower() in l.lower()]
     return out[::-1]
@@ -179,8 +203,7 @@ def index():
         ctx["preordenes"] = rows("""SELECT ts, granja, kilos, json_extract(lineas, '$[0].Pienso') AS pienso, estado,
                                     fecha_entrega FROM preorden ORDER BY ts DESC LIMIT 10""")
         ctx["alertas"] = rows("SELECT dia, granja, reminder_id FROM alerta ORDER BY dia DESC, ts DESC LIMIT 10")
-        # The hidden token only reaches pages opened with ?token=<DASH_TOKEN>; anyone else on the Wi-Fi sees read-only.
-        ctx["token"] = os.environ["DASH_TOKEN"] if token_ok(request.args.get("token")) else None
+        ctx["autorizado"] = autorizado()  # anyone else on the Wi-Fi sees read-only plus the login form
     elif tab == "brain":
         ctx["program"] = rows("""SELECT p.*, f.nombre, f.tipo, f.vigente FROM program p LEFT JOIN farms f USING (granja)
                                  ORDER BY p.granja, CAST(COALESCE(p.etapa, p.silo) AS INT)""")
@@ -191,11 +214,21 @@ def index():
     return render_template_string(PAGE, **ctx)
 
 
+@dash.route("/silos/login", methods=["POST"])
+def silos_login():
+    """DASH_TOKEN once, in a POST body; afterwards the HttpOnly cookie. Wrong or unset token: 403, no cookie."""
+    if not mismo_origen() or not token_ok(request.form.get("token")):
+        abort(403)
+    resp = redirect("/?tab=silos", 303)
+    resp.set_cookie("dash_token", os.environ["DASH_TOKEN"], httponly=True, samesite="Strict", path="/")
+    return resp
+
+
 @dash.route("/silos/nivel", methods=["POST"])
 def silo_nivel():
     """Stores a manual level point. Never echoes the input back."""
     form = request.form
-    if not token_ok(form.get("token")):
+    if not mismo_origen() or not autorizado():
         abort(403)
     silo = rows("SELECT capacidad FROM silos WHERE granja = ? AND silo = ?", (form.get("granja", ""), form.get("silo", "")))
     try:
@@ -209,22 +242,23 @@ def silo_nivel():
         con.execute("INSERT INTO silo_nivel (ts, granja, silo, kg, origen) VALUES (?,?,?,?, 'manual')",
                     (time.time(), form["granja"], form["silo"], kg))
     con.close()
-    return redirect("/?tab=silos&token=" + os.environ["DASH_TOKEN"], 303)
+    return redirect("/?tab=silos", 303)
 
 
 @dash.route("/silos/verificar", methods=["POST"])
 def silos_verificar():
     """Runs the alert job now, without the collector's quiet window (§7: manual demo action). I7 still holds:
     at most one reminder per farm and day. The result is shown on the Silos tab; nothing from the form is echoed."""
-    if not token_ok(request.form.get("token")):
+    if not mismo_origen() or not autorizado():
         abort(403)
     ahora = now()
     ULTIMA.update(ts=ahora.timestamp(), res=prevision.verificar(ahora, brain_api(), DB))
-    return redirect("/?tab=silos&token=" + os.environ["DASH_TOKEN"], 303)
+    return redirect("/?tab=silos", 303)
 
 
 PAGE = """<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>raton4 monitor</title>
 {% if tab in ('resumen', 'logs') %}<meta http-equiv="refresh" content="15">{% endif %}
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -271,6 +305,7 @@ form.verificar { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; m
 form.verificar button { padding:6px 16px; border-color:var(--field); }
 .farm h2 { margin-bottom:2px; } .estado { font-size:15px; font-weight:600; margin-left:10px; }
 .estado.alerta { color:var(--oxide); } .estado.ok { color:var(--field); } .estado.sin { color:var(--straw); }
+.estado.en { color:var(--dust); }
 @media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } .tile { padding-right:16px; margin-right:16px; } }
 </style></head><body>
 <header>
@@ -365,9 +400,12 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
 {% elif tab == 'silos' %}
   {% macro kg(x) %}{{ '{:,.0f}'.format(x).replace(',', '.') }}{% endmacro %}
   <p class="legend">Nivel estimado = último nivel guardado + entregas de pedidos del reloj − consumo medio del lote, repartido por capacidad.
-    {% if not token %}<br>Solo lectura: abre esta pestaña con <code>?tab=silos&amp;token=…</code> (DASH_TOKEN) para guardar niveles y verificar.{% endif %}</p>
-  {% if token %}<form method="post" action="/silos/verificar" class="verificar">
-    <input type="hidden" name="token" value="{{ token }}"><button>Verificar ahora</button>
+  </p>
+  {% if not autorizado %}<form method="post" action="/silos/login" class="verificar">
+    <input type="password" name="token" required autocomplete="current-password" aria-label="DASH_TOKEN"><button>Entrar</button>
+    <span class="muted">Solo lectura: entra con DASH_TOKEN para guardar niveles y verificar.</span></form>{% endif %}
+  {% if autorizado %}<form method="post" action="/silos/verificar" class="verificar">
+    <button>Verificar ahora</button>
     <span class="muted">Avisa al reloj de las granjas en alerta, como mucho una vez al día por granja.</span></form>{% endif %}
   {% if ultima %}<h2>Última verificación, {{ hhmm(ultima.ts) }}</h2>
   <div class="scroll"><table>
@@ -380,7 +418,7 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
     {% else %}<tr><td colspan="6" class="muted">Ninguna granja que verificar (o PREVISION_OFF=1).</td></tr>{% endfor %}
   </table></div>{% endif %}
   {% for g in silos if not g.motivo or g.silos %}<section class="farm">
-    <h2>{{ g.granja }} {{ g.nombre }}<span class="estado {{ g.estado.split()[0] }}">{{ g.estado }}</span></h2>
+    <h2>{{ g.granja }} {{ g.nombre }}<span class="estado {{ g.estado.split()[0] }}">{{ g.estado }}</span>{% if g.motivo %} <span class="muted">· {{ g.motivo }}</span>{% endif %}</h2>
     <p class="legend"><span>{{ '%.1f'|format(g.kg_dia)|replace('.', ',') }} kg/día</span>
       <span>{% if g.dias is defined %}vacío en {{ '%.1f'|format(g.dias)|replace('.', ',') }} días{% else %}falta el nivel de algún silo{% endif %}</span>
       <span>entrega en {{ g.plazo }} {{ 'día' if g.plazo == 1 else 'días' }}</span></p>
@@ -392,8 +430,8 @@ form.verificar button { padding:6px 16px; border-color:var(--field); }
             <rect width="90" height="10" rx="3" fill="#2a2620"/><rect width="{{ [90 * s.estimado / (s.capacidad or 1), 90]|min }}" height="10" rx="3" fill="{{ '#e2553b' if g.estado == 'alerta' else '#8cc63f' }}"/></svg>
             {{ kg(s.estimado) }} kg{% else %}<span class="muted">sin datos</span>{% endif %}</td>
         <td>{% if s.ts %}{{ kg(s.kg) }} kg <span class="muted">{{ hhmm(s.ts)[:11] }}</span>{% else %}<span class="muted">nunca</span>{% endif %}</td>
-        <td>{% if token %}<form method="post" action="/silos/nivel">
-            <input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="granja" value="{{ g.granja }}"><input type="hidden" name="silo" value="{{ s.silo }}">
+        <td>{% if autorizado %}<form method="post" action="/silos/nivel">
+            <input type="hidden" name="granja" value="{{ g.granja }}"><input type="hidden" name="silo" value="{{ s.silo }}">
             <input type="number" name="kg" min="0" max="{{ s.capacidad or 0 }}" step="any" required aria-label="Nuevo nivel del silo {{ s.silo }} de {{ g.nombre }}, en kg">
             <button>Guardar</button></form>{% else %}<span class="muted">-</span>{% endif %}</td>
       </tr>{% endfor %}
