@@ -247,6 +247,9 @@ class PedidoPiensoAgent:
         if propuesto in self.INFO_STATES:
             if not pedidos:
                 self.chatGPTResponse["ModelParms"]["Pedido"] = prev_pedidos
+            # Una consulta no cambia el pedido en curso: el LLM suele devolverlo solo con la granja preguntada
+            # (sin líneas). La consulta usa esa granja; después se repone el pedido previo (ver processResponse).
+            self._en_curso = (prev_pedidos, confirmando)
             if prev.get("Sugerencia"):  # una pregunta en medio no retira la propuesta
                 self.chatGPTResponse["ModelParms"]["Sugerencia"] = prev["Sugerencia"]
             return
@@ -407,12 +410,23 @@ class PedidoPiensoAgent:
             self.set_message("Hasta luego. Pedido no creado.", "Hasta luego.")
             return
         if estado in self.INFO_STATES:
+            en_curso, confirmaba = getattr(self, "_en_curso", ([], False))
+            if estado == "PP_INFO_PEDIDO" and en_curso:
+                parms["Pedido"] = copy.deepcopy(en_curso)  # "¿cómo va el pedido?" habla del que está en curso
             try:
                 self.handle_info_state(estado)
             except Exception:
                 self._log_error("handle_info_state")
                 self._set_state("PP_CAPTURE" if parms.get("Pedido") else "PP_WAITING_REQUEST")
                 self.set_message("No puedo consultar los datos ahora. Inténtalo de nuevo.")
+            if en_curso and estado != "PP_INFO_PEDIDO":
+                parms["Pedido"] = copy.deepcopy(en_curso)
+                if confirmaba:  # caso real: tras "¿qué granjas tengo?" el pedido confirmable se perdía
+                    self._set_state("PP_CONFIRM", "Si")
+                    self.set_message(self.chatGPTResponse["Message_text"] + "\n¿Confirmo el pedido? Di sí o no.",
+                                     self.chatGPTResponse["Message_voice"])
+                elif parms.get("Estado") == "PP_WAITING_REQUEST":
+                    self._set_state("PP_CAPTURE")
             return
         if estado != "PP_CREATE":
             return
