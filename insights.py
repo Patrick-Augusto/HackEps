@@ -120,7 +120,7 @@ def granjas(db=None, granja=None, hoy=None):
     where, args = (" WHERE granja = ?", (granja,)) if granja else ("", ())
     lots, prog = _rows("SELECT * FROM lots" + where, args, db), _rows("SELECT * FROM program" + where, args, db)
     silos = _rows("SELECT * FROM silos" + where, args, db)
-    out = []
+    todos, out = pedidos_reloj(granja, db), []  # una lectura de turns para todas las granjas
     for f in _rows("SELECT * FROM farms" + where + " ORDER BY granja", args, db):
         g = f["granja"]
         p_rows = [p for p in prog if p["granja"] == g]
@@ -135,7 +135,7 @@ def granjas(db=None, granja=None, hoy=None):
                  (["Consumo sin lote activo"] if real and not info else []) + \
                  (["Calor {:.0f} °C el {}".format(caliente["tmax"], caliente["fecha"][8:] + "/" + caliente["fecha"][5:7])]
                   if caliente else [])
-        pedidos = pedidos_reloj(g, db)
+        pedidos = [p for p in todos if p["granja"] == g]
         out.append(dict(f, info=info, clima=dias, pedidos=pedidos, pedido=pedidos[0] if pedidos else None, avisos=avisos,
                         programa=p_rows, silos=[s for s in silos if s["granja"] == g]))
     return out

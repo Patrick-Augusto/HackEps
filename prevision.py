@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 import requests
 
 from insights import _rows, granjas, pedidos_reloj
-from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, fecha_entrega, fmt_kg, validate_pedido
+from PedidoPienso.pp_rules import KILOS_MAX_PEDIDO, KILOS_MIN_PEDIDO, dias_txt, fecha_entrega, fmt_kg, validate_pedido
 
 ESTADOS = ("pendiente", "aceptada", "descartada", "caducada")
 log = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ def consumo_diario(granja):
 
 def estoque_hoy(puntos, entregas, kg_dia, ahora):
     """{silo: kg} hoy: ultimo punto manual + entregas con fecha_entrega posterior al punto y <= hoy
-    - kg_dia * dias desde el punto * (capacidad_silo / capacidad_total). Nunca < 0.
+    - kg_dia * dias desde el punto * (capacidad_silo / capacidad_total). Nunca < 0 ni > capacidad del silo.
     Silo sin punto manual -> None (la granja queda "sin datos" y no alerta).
 
     puntos: [{"silo", "capacidad", "ts", "kg"}], un elemento por silo (ts/kg None sin punto; ver ultimos_puntos).
@@ -64,7 +64,7 @@ def estoque_hoy(puntos, entregas, kg_dia, ahora):
                     if desde.strftime("%Y%m%d") < e["fecha_entrega"] <= hoy)
         dias = max(0.0, (ahora - desde).total_seconds() / 86400)
         cuota = float(p["capacidad"] or 0) / cap_total if cap_total else 0.0
-        out[p["silo"]] = max(0.0, float(p["kg"]) + llega - kg_dia * dias * cuota)
+        out[p["silo"]] = min(float(p["capacidad"] or 0), max(0.0, float(p["kg"]) + llega - kg_dia * dias * cuota))
     return out
 
 
@@ -108,16 +108,19 @@ def en_transito(granja, entregas, ahora, db=None):
         (granja, ahora.strftime("%Y%m%d")), db))
 
 
-def entregas_reloj(granja, db=None):
-    """Entregas de los pedidos del reloj de la granja (turns), sin repetir pedido_id."""
-    return [e for p in pedidos_reloj(granja, db) for e in p["entregas"] if e["granja"] == granja]
+def entregas_reloj(granja, db=None, pedidos=None):
+    """Entregas de los pedidos del reloj de la granja (turns), sin repetir pedido_id.
+    pedidos: los de insights.granjas (g["pedidos"]), para no releer turns por granja."""
+    pedidos = pedidos_reloj(granja, db) if pedidos is None else pedidos
+    return [e for p in pedidos for e in p["entregas"] if e["granja"] == granja]
 
 
 def ultimos_puntos(granja, db=None):
-    """Por silo del snapshot: capacidad + ultimo punto manual del panel (ts/kg None si no hay)."""
+    """Por silo del snapshot con capacidad > 0: capacidad + ultimo punto manual del panel (ts/kg None si no hay).
+    Un silo de capacidad 0 no guarda pienso (el panel no le admite nivel): fuera, o dejaria la granja "sin datos"."""
     return _rows("SELECT s.silo, s.capacidad, n.ts, n.kg FROM silos s LEFT JOIN silo_nivel n ON n.rowid = "
                  "(SELECT rowid FROM silo_nivel WHERE granja = s.granja AND silo = s.silo AND origen = 'manual' "
-                 "ORDER BY ts DESC LIMIT 1) WHERE s.granja = ? ORDER BY s.silo", (granja,), db)
+                 "ORDER BY ts DESC LIMIT 1) WHERE s.granja = ? AND s.capacidad > 0 ORDER BY s.silo", (granja,), db)
 
 
 def brain_snapshot(db=None):
@@ -189,6 +192,8 @@ def preorden_motivo(granja, estoque, kg_dia, brain_api, ahora=None):
     # espacio libre el dia de entrega: el consumo hasta entonces se reparte por capacidad (como estoque_hoy)
     cap, plazo = info["silos"], plazo_entrega(ahora)
     cap_total = sum(cap.values())
+    if cap_total <= 0:
+        return None, "sin capacidad"
     libre = {s: max(0, math.floor(c - max(0.0, float(estoque.get(s) or 0) - kg_dia * plazo * c / cap_total)))
              for s, c in cap.items()}
     techo = min(sum(libre.values()), info["hasta_objetivo"], KILOS_MAX_PEDIDO)
@@ -213,9 +218,7 @@ TEXTO_MAX = 120  # Recordatorios/ReminderAgent.MAX_TEXT_LENGTH: lo que cabe en l
 
 
 def _texto(nombre, dias):
-    n = max(1, math.floor(dias))
-    resto = ": te quedarás sin pienso en %d %s. Abre «Pedido de pienso», ya está preparado." % (
-        n, "día" if n == 1 else "días")
+    resto = ": te quedarás sin pienso en %s. Abre «Pedido de pienso», ya está preparado." % dias_txt(dias)
     return (nombre or "")[:TEXTO_MAX - len(resto)] + resto
 
 
@@ -244,64 +247,71 @@ def verificar(ahora, brain_api, db, quiet=None):
         r = {"granja": g["granja"], "nombre": g["nombre"], "estado": "ok", "motivo": None, "dias_hasta_vacio": None,
              "plazo": None, "preorden_id": None, "reminder_id": None}
         out.append(r)
-        kg_dia, puntos = consumo_diario(g), ultimos_puntos(g["granja"], db)
-        if not kg_dia:
-            r.update(estado="no elegible", motivo="sin consumo (madres, varios lotes o sin lote)")
-            continue
-        if not puntos or any(p["ts"] is None for p in puntos):
-            r["estado"] = "sin datos"
-            continue
-        entregas = entregas_reloj(g["granja"], db)
-        estoque = estoque_hoy(puntos, entregas, kg_dia, ahora)
-        dias, plazo = dias_hasta_vacio(sum(estoque.values()), kg_dia), plazo_entrega(ahora)
-        r.update(dias_hasta_vacio=round(dias, 1), plazo=plazo)
-        if not debe_alertar(dias, plazo):
-            continue
-        r["estado"] = "alerta"
-        if not HORARIO[0] <= ahora.hour < HORARIO[1]:
-            r["motivo"] = "fuera de horario"
-            continue
-        if en_transito(g["granja"], entregas, ahora, db):
-            r.update(estado="en camino", motivo="hay un pedido en camino")
-            continue
-        if _rows("SELECT 1 FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]), db):
-            r["motivo"] = "ya avisada hoy"
-            continue
-        pre, motivo = preorden_motivo(g["granja"], estoque, kg_dia, snap, ahora)
-        if pre is None:
-            r["motivo"] = motivo
-            continue
-        try:  # I7: la fila se reserva ANTES de tocar pre-ordenes y de Brain; si ya existe, otro proceso aviso
-            _sql(db, "INSERT INTO alerta (dia, granja, ts) VALUES (?,?,?)", (dia, g["granja"], ahora.timestamp()))
-        except sqlite3.IntegrityError:
-            r["motivo"] = "ya avisada hoy"
-            continue
-        # reusa la pendiente si aun valida (el agente ya la puede estar ofreciendo); si no, caducada y una nueva
-        vieja = _rows("SELECT id, lineas FROM preorden WHERE granja = ? AND estado = 'pendiente' ORDER BY ts DESC "
-                      "LIMIT 1", (g["granja"],), db)
-        if vieja and validate_pedido([{"Granja": g["granja"], "Lineas": json.loads(vieja[0]["lineas"])}],
-                                     snap, ahora)["ok"]:
-            pid = vieja[0]["id"]
-            _sql(db, "UPDATE preorden SET dias_hasta_vacio = ?, fecha_entrega = ? WHERE id = ?",
-                 (dias, fecha_entrega(ahora), pid))
-        else:
-            _sql(db, "UPDATE preorden SET estado = 'caducada' WHERE granja = ? AND estado = 'pendiente'", (g["granja"],))
-            pid = _sql(db, "INSERT INTO preorden (ts, granja, lineas, kilos, dias_hasta_vacio, fecha_entrega, estado) "
-                           "VALUES (?,?,?,?,?,?,'pendiente')", (ahora.timestamp(), g["granja"], json.dumps(pre["lineas"]),
-                                                                pre["kilos"], dias, fecha_entrega(ahora))).lastrowid
-        r["preorden_id"] = pid
-        _sql(db, "UPDATE alerta SET preorden_id = ? WHERE dia = ? AND granja = ?", (pid, dia, g["granja"]))
-        rid = _recordatorio(brain_api, quiet, _texto(g["nombre"], dias),
-                            (ahora + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M"), pid, r)
-        if rid is False:  # Brain fallo seguro: sin reserva, se reintenta en el proximo ciclo con la misma pre-orden
-            _sql(db, "DELETE FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]))
-            continue
-        if r["estado"] == "error":  # timeout sin confirmar: la reserva queda (reminder_id NULL), hoy no se reenvia
-            continue
-        r["reminder_id"] = rid
-        _sql(db, "UPDATE alerta SET reminder_id = ? WHERE dia = ? AND granja = ?", (rid, dia, g["granja"]))
-        _sql(db, "UPDATE preorden SET reminder_id = ? WHERE id = ?", (rid, pid))
-        r["motivo"] = "recordatorio enviado"
+        try:  # una granja con datos raros nunca para las demas
+            kg_dia, puntos = consumo_diario(g), ultimos_puntos(g["granja"], db)
+            if not kg_dia:
+                r.update(estado="no elegible", motivo="sin consumo (madres, varios lotes o sin lote)")
+                continue
+            if not puntos:
+                r.update(estado="sin datos", motivo="sin capacidad")
+                continue
+            if any(p["ts"] is None for p in puntos):
+                r["estado"] = "sin datos"
+                continue
+            entregas = entregas_reloj(g["granja"], db, g["pedidos"])
+            estoque = estoque_hoy(puntos, entregas, kg_dia, ahora)
+            dias, plazo = dias_hasta_vacio(sum(estoque.values()), kg_dia), plazo_entrega(ahora)
+            r.update(dias_hasta_vacio=round(dias, 1), plazo=plazo)
+            if not debe_alertar(dias, plazo):
+                continue
+            r["estado"] = "alerta"
+            if not HORARIO[0] <= ahora.hour < HORARIO[1]:
+                r["motivo"] = "fuera de horario"
+                continue
+            if en_transito(g["granja"], entregas, ahora, db):
+                r.update(estado="en camino", motivo="hay un pedido en camino")
+                continue
+            if _rows("SELECT 1 FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]), db):
+                r["motivo"] = "ya avisada hoy"
+                continue
+            pre, motivo = preorden_motivo(g["granja"], estoque, kg_dia, snap, ahora)
+            if pre is None:
+                r["motivo"] = motivo
+                continue
+            try:  # I7: la fila se reserva ANTES de tocar pre-ordenes y de Brain; si ya existe, otro proceso aviso
+                _sql(db, "INSERT INTO alerta (dia, granja, ts) VALUES (?,?,?)", (dia, g["granja"], ahora.timestamp()))
+            except sqlite3.IntegrityError:
+                r["motivo"] = "ya avisada hoy"
+                continue
+            # reusa la pendiente si aun valida (el agente ya la puede estar ofreciendo); si no, caducada y una nueva
+            vieja = _rows("SELECT id, lineas FROM preorden WHERE granja = ? AND estado = 'pendiente' ORDER BY ts DESC "
+                          "LIMIT 1", (g["granja"],), db)
+            if vieja and validate_pedido([{"Granja": g["granja"], "Lineas": json.loads(vieja[0]["lineas"])}],
+                                         snap, ahora)["ok"]:
+                pid = vieja[0]["id"]
+                _sql(db, "UPDATE preorden SET dias_hasta_vacio = ?, fecha_entrega = ? WHERE id = ?",
+                     (dias, fecha_entrega(ahora), pid))
+            else:
+                _sql(db, "UPDATE preorden SET estado = 'caducada' WHERE granja = ? AND estado = 'pendiente'", (g["granja"],))
+                pid = _sql(db, "INSERT INTO preorden (ts, granja, lineas, kilos, dias_hasta_vacio, fecha_entrega, estado) "
+                               "VALUES (?,?,?,?,?,?,'pendiente')", (ahora.timestamp(), g["granja"], json.dumps(pre["lineas"]),
+                                                                    pre["kilos"], dias, fecha_entrega(ahora))).lastrowid
+            r["preorden_id"] = pid
+            _sql(db, "UPDATE alerta SET preorden_id = ? WHERE dia = ? AND granja = ?", (pid, dia, g["granja"]))
+            rid = _recordatorio(brain_api, quiet, _texto(g["nombre"], dias),
+                                (ahora + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M"), pid, r)
+            if rid is False:  # Brain fallo seguro: sin reserva, se reintenta en el proximo ciclo con la misma pre-orden
+                _sql(db, "DELETE FROM alerta WHERE dia = ? AND granja = ?", (dia, g["granja"]))
+                continue
+            if r["estado"] == "error":  # timeout sin confirmar: la reserva queda (reminder_id NULL), hoy no se reenvia
+                continue
+            r["reminder_id"] = rid
+            _sql(db, "UPDATE alerta SET reminder_id = ? WHERE dia = ? AND granja = ?", (rid, dia, g["granja"]))
+            _sql(db, "UPDATE preorden SET reminder_id = ? WHERE id = ?", (rid, pid))
+            r["motivo"] = "recordatorio enviado"
+        except Exception:
+            log.warning("prevision: verificar fallo en la granja %s", g["granja"], exc_info=True)
+            r.update(estado="error", motivo="error al calcular la previsión")
     return out
 
 
@@ -316,7 +326,7 @@ def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
         res = brain_api["create_reminder"](texto, scheduled_at, "tono2",
                                            metadata={"tipo": "prevision", "preorden": pid})
         return ((res or {}).get("reminder") or {}).get("reminder_id")
-    except requests.Timeout:
+    except (requests.Timeout, requests.ConnectionError):  # la conexion cae tras enviar: puede haberse creado
         try:
             lista = brain_api["list_reminders"](include_closed=True, limit=200)["reminders"]
         except Exception:
@@ -333,14 +343,19 @@ def _recordatorio(brain_api, quiet, texto, scheduled_at, pid, r):
     return False
 
 
-def preorden_pendiente(db, granja=None):
+def preorden_pendiente(db, granja=None, ahora=None, pedidos=None):
     """La pre-orden pendiente mas urgente (menor dias_hasta_vacio) o None; con granja, solo de esa granja (BI).
+    Nunca la de una granja con pedido en camino (I9, en_transito): seria un pedido doble.
+    pedidos: insights.pedidos_reloj ya cargados (el BI), para no releer turns.
 
     Contrato congelado (§8): {"id", "granja", "nombre", "lineas", "kilos", "dias_hasta_vacio"}."""
-    r = _rows("SELECT p.id, p.granja, f.nombre, p.lineas, p.kilos, p.dias_hasta_vacio FROM preorden p "
+    ahora = ahora or datetime.now()
+    for r in _rows("SELECT p.id, p.granja, f.nombre, p.lineas, p.kilos, p.dias_hasta_vacio FROM preorden p "
               "LEFT JOIN farms f ON f.granja = p.granja WHERE p.estado = 'pendiente' AND (? IS NULL OR p.granja = ?) "
-              "ORDER BY p.dias_hasta_vacio IS NULL, p.dias_hasta_vacio, p.ts DESC LIMIT 1", (granja, granja), db)
-    return dict(r[0], lineas=json.loads(r[0]["lineas"])) if r else None
+              "ORDER BY p.dias_hasta_vacio IS NULL, p.dias_hasta_vacio, p.ts DESC", (granja, granja), db):
+        if not en_transito(r["granja"], entregas_reloj(r["granja"], db, pedidos), ahora, db):
+            return dict(r, lineas=json.loads(r["lineas"]))
+    return None
 
 
 def preorden_marcar(db, id, estado, pedido_id=None, granja=None):

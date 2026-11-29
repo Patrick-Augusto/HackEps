@@ -141,9 +141,9 @@ def silos_view(ahora=None):
         kg_dia = prevision.consumo_diario(f)
         puntos = prevision.ultimos_puntos(f["granja"], DB)
         if not puntos:
-            g.update(estado="sin datos", motivo="sin datos: Brain no tiene silos para esta granja")
+            g.update(estado="sin datos", motivo="sin datos: Brain no tiene silos con capacidad para esta granja")
             continue
-        entregas = prevision.entregas_reloj(f["granja"], DB)
+        entregas = prevision.entregas_reloj(f["granja"], DB, f["pedidos"])
         estoque = prevision.estoque_hoy(puntos, entregas, kg_dia, ahora)
         g.update(kg_dia=kg_dia, plazo=prevision.plazo_entrega(ahora),
                  silos=[dict(p, estimado=estoque[p["silo"]]) for p in puntos])
